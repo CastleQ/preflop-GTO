@@ -172,11 +172,15 @@ impl B<'_> {
             Some(kind) => {
                 let mut invested: Vec<f32> = (0..self.n).map(|i| self.inv(st, i)).collect();
                 if alive.len() > 1 {
-                    // refund bets nobody matched; the ante is dead money and is added back after the cap
+                    // refund bets nobody matched. BB's live bet is capped at stack - ante (the ante is dead
+                    // money out of its stack), then the ante is added back.
+                    // shortcut: in 3+-way all-ins with BB all-in, the others' 1bb above BB's cap is folded
+                    // into the main pot instead of a side pot; build real side pots if that ever matters.
+                    let live = |j: usize| if j == self.bb() { st.bet[j].min(self.stack - self.ante) } else { st.bet[j] };
                     for &i in &alive {
-                        let m = alive.iter().filter(|&&j| j != i).map(|&j| st.bet[j]).fold(0.0, f32::max);
+                        let m = alive.iter().filter(|&&j| j != i).map(|&j| live(j)).fold(0.0, f32::max);
                         let ante = if i == self.bb() { self.ante } else { 0.0 };
-                        invested[i] = (st.bet[i].min(m) + ante).min(self.stack);
+                        invested[i] = live(i).min(m) + ante;
                     }
                 }
                 self.push(Node::Terminal { kind, invested, alive: alive.iter().map(|&i| i as u8).collect() })
@@ -319,15 +323,18 @@ mod tests {
     }
     #[test]
     fn bb_ante_reduces_bb_stack() {
-        // 2.5bb + ante: SB all-in (2.5) -> BB can only match 1.5 bet + 1 ante = 2.5 invested
-        let t = build_tree(&cfg(2, 2.5, Format::Tournament, true), 1_000_000).unwrap();
-        let i = walk(&t, &[Action::AllIn, Action::Call]);
-        match &t.nodes[i] {
-            Node::Terminal { kind, invested, .. } => {
-                assert_eq!(*kind, TerminalKind::AllIn);
-                assert_eq!(invested, &vec![2.5, 2.5]);
+        // 2.5bb + ante: SB all-in (2.5) -> BB can only match 1.5 live (+1 dead ante); SB gets 1 back
+        // 10bb + ante: SB shoves 10, BB calls with 9 live -> SB invests 9, pot 19
+        for (stack, want) in [(2.5, [1.5, 2.5]), (10.0, [9.0, 10.0])] {
+            let t = build_tree(&cfg(2, stack, Format::Tournament, true), 1_000_000).unwrap();
+            let i = walk(&t, &[Action::AllIn, Action::Call]);
+            match &t.nodes[i] {
+                Node::Terminal { kind, invested, .. } => {
+                    assert_eq!(*kind, TerminalKind::AllIn);
+                    assert_eq!(invested, &want.to_vec());
+                }
+                _ => panic!(),
             }
-            _ => panic!(),
         }
     }
     #[test]

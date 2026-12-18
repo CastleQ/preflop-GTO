@@ -172,10 +172,11 @@ impl B<'_> {
             Some(kind) => {
                 let mut invested: Vec<f32> = (0..self.n).map(|i| self.inv(st, i)).collect();
                 if alive.len() > 1 {
-                    // refund chips nobody matched
+                    // refund bets nobody matched; the ante is dead money and is added back after the cap
                     for &i in &alive {
-                        let m = alive.iter().filter(|&&j| j != i).map(|&j| self.inv(st, j)).fold(0.0, f32::max);
-                        invested[i] = invested[i].min(m);
+                        let m = alive.iter().filter(|&&j| j != i).map(|&j| st.bet[j]).fold(0.0, f32::max);
+                        let ante = if i == self.bb() { self.ante } else { 0.0 };
+                        invested[i] = (st.bet[i].min(m) + ante).min(self.stack);
                     }
                 }
                 self.push(Node::Terminal { kind, invested, alive: alive.iter().map(|&i| i as u8).collect() })
@@ -279,16 +280,41 @@ mod tests {
         for (stack, ante) in [(100.0, true), (20.0, true), (2.5, true), (10.0, false)] {
             let t = build_tree(&cfg(4, stack, Format::Tournament, ante), 10_000_000).unwrap();
             for n in &t.nodes {
-                if let Node::Terminal { invested, alive, .. } = n {
+                if let Node::Terminal { invested, .. } = n {
                     assert!(invested.iter().all(|&x| x <= stack + 1e-4));
-                    if alive.len() > 1 {
-                        for &i in alive {
-                            let m = alive.iter().filter(|&&j| j != i).map(|&j| invested[j as usize]).fold(0.0, f32::max);
-                            assert!(invested[i as usize] <= m + 1e-4);
-                        }
-                    }
                 }
             }
+        }
+    }
+    #[test]
+    fn ante_survives_terminal() {
+        let t = build_tree(&cfg(3, 100.0, Format::Tournament, true), 1_000_000).unwrap();
+        let i = walk(&t, &[Action::Raise(3.0), Action::Fold, Action::Call]);
+        match &t.nodes[i] {
+            Node::Terminal { invested, .. } => assert_eq!(invested, &vec![3.0, 0.5, 4.0]),
+            _ => panic!(),
+        }
+        // HU: SB limps, BB checks
+        let t = build_tree(&cfg(2, 100.0, Format::Tournament, true), 1_000_000).unwrap();
+        let i = walk(&t, &[Action::Call, Action::Check]);
+        match &t.nodes[i] {
+            Node::Terminal { invested, .. } => assert_eq!(invested, &vec![1.0, 2.0]),
+            _ => panic!(),
+        }
+    }
+    #[test]
+    fn cash_lj_open_threebet_sizes() {
+        let t = build_tree(&cfg(6, 100.0, Format::Cash, false), 10_000_000).unwrap();
+        let i = walk(&t, &[Action::Raise(2.5)]);
+        assert_eq!(acts(&t, i), vec![Action::Fold, Action::Call, Action::Raise(7.5), Action::Raise(10.0), Action::Raise(12.5), Action::AllIn]);
+    }
+    #[test]
+    fn reraise_wraps_to_opener() {
+        let t = build_tree(&cfg(6, 100.0, Format::Cash, false), 10_000_000).unwrap();
+        let i = walk(&t, &[Action::Raise(2.0), Action::Fold, Action::Fold, Action::Fold, Action::Raise(6.0), Action::Fold]);
+        match &t.nodes[i] {
+            Node::Decision { seat, .. } => assert_eq!(*seat, 0),
+            _ => panic!(),
         }
     }
     #[test]

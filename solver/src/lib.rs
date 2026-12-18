@@ -3,3 +3,4 @@ pub mod tree;
 pub mod hands;
 pub mod equity;
 pub mod terminal;
+pub mod cfr;

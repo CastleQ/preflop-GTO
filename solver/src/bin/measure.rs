@@ -36,31 +36,35 @@ fn measure_table(max_nodes: usize) -> String {
     out
 }
 
-fn peak_kb() -> u64 {
+/// Linux only: clear_refs=5 resets VmHWM to the current RSS (Linux 4.0+).
+fn reset_peak() { let _ = std::fs::write("/proc/self/clear_refs", "5"); }
+
+fn peak_mb() -> String {
     std::fs::read_to_string("/proc/self/status").ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()))
-        .unwrap_or(0)
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
+        .map_or("unknown".into(), |kb| format!("{} MB", kb / 1024))
 }
 
 fn solve_sample(iters: u32, max_nodes: usize) {
     let eq = Tables::load();
-    println!("\n## 표본 계산 ({iters}회, 100bb 캐시; 메모리는 누적 최대치 VmHWM)");
+    println!("\n## 표본 계산 ({iters}회, 100bb 캐시; 메모리는 샘플별 VmHWM, 리눅스 전용)");
     for players in [2u8, 6, 9] {
         let cfg = GameConfig { players, stack_bb: 100.0, format: Format::Cash, ante: false };
         let Ok(tree) = build_tree(&cfg, max_nodes) else { println!("- {players}인: 상한 초과, 건너뜀"); continue };
+        reset_peak();
         let t = std::time::Instant::now();
         let _ = solve(&tree, &cfg, &eq, iters);
-        println!("- {players}인: 노드 {}, {:.1}초, 최대 메모리 {} MB", tree.nodes.len(), t.elapsed().as_secs_f64(), peak_kb() / 1024);
+        println!("- {players}인: 노드 {}, {:.1}초, 최대 메모리 {}", tree.nodes.len(), t.elapsed().as_secs_f64(), peak_mb());
     }
 }
 
 /// Usage: measure --max-nodes <n> [--solve-sample <iters>]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let get = |k: &str| args.iter().position(|a| a == k).map(|i| args.get(i + 1).unwrap_or_else(|| panic!("{k} 값 필요")).parse::<usize>().expect("숫자 필요"));
-    let max_nodes = get("--max-nodes").expect("--max-nodes <n> 필요");
+    let get = |k: &str| args.iter().position(|a| a == k).map(|i| args.get(i + 1).unwrap_or_else(|| panic!("{k} 값 필요")).clone());
+    let max_nodes: usize = get("--max-nodes").expect("--max-nodes <n> 필요").parse().expect("숫자 필요");
     print!("{}", measure_table(max_nodes));
-    if let Some(iters) = get("--solve-sample") { solve_sample(iters as u32, max_nodes); }
+    if let Some(v) = get("--solve-sample") { solve_sample(v.parse().expect("--solve-sample <u32> 필요"), max_nodes); }
 }
 
 #[cfg(test)]

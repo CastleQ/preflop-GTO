@@ -17,13 +17,13 @@
 - 베팅 크기 (오픈은 bb 금액, 3벳은 "직전 레이즈 금액의 배수", 4벳은 "3벳 금액의 배수"):
   - 토너먼트: 오픈 2 · 2.5 · 3bb · 올인 / 3벳 3배 · 4배 · 올인 / 4벳 2.2배 · 올인 / 5벳 이상 올인만
   - 캐시: 오픈 2 · 2.5 · 3 · 4 · 5bb · 올인 / 3벳 3배 · 4배 · 5배 · 올인 / 4벳 2배 · 3배 · 4배 · 올인 / 5벳 이상 올인만
-- 어떤 크기가 그 사람 남은 스택의 0.67 이상이면 올인으로 합친다. 같은 금액이 된 선택지는 하나로 합친다.
+- 레이즈 후 그 사람의 총 베팅 금액이 시작 스택의 0.67 이상이면 올인으로 합친다. 같은 금액이 된 선택지는 하나로 합친다.
 - 림프: 모든 자리에서 허용(아무도 레이즈하지 않았을 때 BB 금액 콜). BB는 레이즈가 없으면 체크/레이즈.
 - 플랍 인원 상한 3명: 아직 폴드하지 않은 인원(행동 전인 사람 제외, 블라인드는 포함)이 이미 3명이면 그 뒤 사람에게는 콜·림프를 주지 않는다(폴드·레이즈·올인만). **[Claude 결정, 측정 후 재검토]**
 - 빈도는 정확한 값(f32)으로 계산·보관. 반올림 단계 없음.
 
 ## Review Focus
-1. 스택이 짧아 오픈 2bb도 스택의 0.67 이상인 경우(예: 3bb 스택) → 선택지가 폴드·올인만 남아야 하고 트리가 비어서는 안 된다.
+1. 스택이 짧아 오픈 2bb도 스택의 0.67 이상인 경우(예: 2.5bb 스택) → 선택지가 폴드·올인만 남아야 하고 트리가 비어서는 안 된다.
 2. 올인 금액이 상대 스택보다 큰 경우 → 콜한 사람은 자기 스택까지만 걸고, 남는 금액은 돌려받아야 한다(팟 계산 오류 방지).
 3. 모두 폴드하고 BB만 남는 경우 → BB가 블라인드·앤티를 가져가고 행동 없이 끝나야 한다.
 4. 앤티 토글 켬/끔 → 팟 시작 금액만 다르고 트리 구조는 같아야 한다.
@@ -100,7 +100,10 @@
   - `pub struct GameConfig { pub players: u8, pub stack_bb: f32, pub format: Format, pub ante: bool }`
   - `pub enum Action { Fold, Check, Call, Raise(f32 /*총 베팅 금액 bb*/), AllIn }`
   - `pub struct Tree { pub nodes: Vec<Node> }`, `pub enum Node { Decision { seat: u8, actions: Vec<(Action, usize /*자식*/)>, pot: f32 }, Terminal { kind: TerminalKind, invested: Vec<f32>, alive: Vec<u8> } }`, `pub enum TerminalKind { Uncontested, AllIn, SeeFlop }`
-  - `pub fn build_tree(cfg: &GameConfig, max_nodes: usize) -> Result<Tree, TreeTooBig>`
+  - `pub struct SizeSet { pub open: Vec<f32>, pub threebet: Vec<f32>, pub fourbet: Vec<f32>, pub limp: bool }` (올인은 항상 포함), `SizeSet::for_format(f: Format) -> SizeSet` (Global Constraints 값)
+  - `pub fn build_tree_with(cfg: &GameConfig, sizes: &SizeSet, max_nodes: usize) -> Result<Tree, TreeTooBig>`
+  - `pub fn build_tree(cfg: &GameConfig, max_nodes: usize) -> Result<Tree, TreeTooBig>` = `build_tree_with(cfg, &SizeSet::for_format(cfg.format), max_nodes)`
+  - `limp: false`면 SB를 포함해 누구도 림프(레이즈 없는 상태의 Call)를 할 수 없다. BB 체크는 그대로.
   - `pub fn seat_names(players: u8) -> Vec<&'static str>`
 
 - [ ] **Step 1: 실패하는 테스트** (`tree.rs` 안)
@@ -110,8 +113,8 @@ fn root_actions(cfg: GameConfig) -> Vec<Action> { /* tree.nodes[0]의 actions �
     let a = root_actions(GameConfig{players:2, stack_bb:100.0, format:Format::Tournament, ante:false});
     assert_eq!(a, vec![Action::Fold, Action::Call, Action::Raise(2.0), Action::Raise(2.5), Action::Raise(3.0), Action::AllIn]);
 }
-#[test] fn short_stack_collapses() {   // Review Focus 1: 3bb 스택
-    let a = root_actions(GameConfig{players:2, stack_bb:3.0, format:Format::Tournament, ante:false});
+#[test] fn short_stack_collapses() {   // Review Focus 1: 2.5bb 스택 (2/2.5=0.8 ≥ 0.67 → 모든 오픈이 올인으로 합쳐짐)
+    let a = root_actions(GameConfig{players:2, stack_bb:2.5, format:Format::Tournament, ante:false});
     assert_eq!(a, vec![Action::Fold, Action::Call, Action::AllIn]);
 }
 #[test] fn cash_6max_utg_opens() {
@@ -163,13 +166,13 @@ fn root_actions(cfg: GameConfig) -> Vec<Action> { /* tree.nodes[0]의 actions �
 ```rust
 #[test] fn matches_published_nash_10bb() {
     // 10bb 헤즈업, 토너먼트 앤티 없음, 단 SB 선택지를 폴드/올인으로만 제한한 트리
-    // (build_tree 결과에서 루트 액션을 Fold, AllIn만 남기는 테스트용 헬퍼)
+    // build_tree_with(cfg, &SizeSet{open:vec![], threebet:vec![], fourbet:vec![], limp:false}, ..) → SB는 Fold/AllIn만
     // 공개 정답표와 핸드별 빈도 차이가 0.1 이하인 핸드가 169종 중 160종 이상
     // exploitability_hu < 0.5 bb/100
 }
 ```
 - [ ] **Step 2:** 실패 확인
-- [ ] **Step 3:** 구현: Discounted CFR(α=1.5, β=0, γ=2), 169종 범위 벡터 단위로 계산. 상대 핸드 가중치는 `Equity2/3`의 weight 사용(카드 겹침 근사). 3인 이상은 같은 방식으로 돌리되 수렴 보장 없음을 주석으로 남긴다.
+- [ ] **Step 3:** 구현: Discounted CFR(α=1.5, β=0, γ=2), 169종 범위 벡터 단위로 계산. 속도가 필요하면 `terminal.rs`에 범위 벡터용 함수를 추가하되, Task 4의 `payoff`를 기준값으로 삼는 일치 테스트를 함께 둔다. 상대 핸드 가중치는 `Equity2/3`의 weight 사용(카드 겹침 근사). 3인 이상은 같은 방식으로 돌리되 수렴 보장 없음을 주석으로 남긴다.
 - [ ] **Step 4:** `cargo test --release -p solver matches_published_nash_10bb` → PASS, 걸린 시간 기록
 - [ ] **Step 5:** 커밋 `feat(solver): DCFR + HU push/fold check`
 
@@ -184,7 +187,7 @@ fn root_actions(cfg: GameConfig) -> Vec<Action> { /* tree.nodes[0]의 actions �
 
 - [ ] **Step 1:** DEEPFOLD RFI 파일 읽기 테스트: UTG 파일에서 `AA`의 Raise 빈도 = 1.0
 - [ ] **Step 2:** 실패 확인 → 읽기 구현 → PASS
-- [ ] **Step 3:** 6인 100bb 캐시 계산(오픈 2.5bb 비교) 후 표 출력. `REALIZE_OOP`를 0.75~0.95 사이 0.05 간격으로 돌려 차이가 가장 작은 값을 `terminal.rs` 상수에 반영.
+- [ ] **Step 3:** 6인 100bb 캐시를 `build_tree_with`(open [2.5], threebet·fourbet는 캐시 기본값, limp false)로 계산 후 표 출력. `REALIZE_OOP`를 0.75~0.95 사이 0.05 간격으로 돌려 차이가 가장 작은 값을 `terminal.rs` 상수에 반영.
 - [ ] **Step 4:** 결과 표를 `docs/measurements/2026-12-deepfold-compare.md`에 저장 (합격 기준 없음, 기록용. 단 자리별 오픈 비율 차이가 10%p를 넘으면 사용자에게 보고)
 - [ ] **Step 5:** 커밋 `feat(solver): deepfold comparison + realization tuning`
 

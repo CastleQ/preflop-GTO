@@ -1,2 +1,4 @@
+pub mod config;
+pub mod tree;
 pub mod hands;
 pub mod equity;

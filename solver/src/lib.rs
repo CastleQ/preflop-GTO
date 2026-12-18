@@ -4,3 +4,5 @@ pub mod hands;
 pub mod equity;
 pub mod terminal;
 pub mod cfr;
+
+pub mod deepfold;

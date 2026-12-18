@@ -5,6 +5,7 @@ use crate::tree::TerminalKind;
 pub struct Tables {
     pub e2: Equity2,
     pub e3: Equity3,
+    pub realize_oop: f32,
 }
 
 impl Tables {
@@ -13,12 +14,13 @@ impl Tables {
         Tables {
             e2: Equity2::load(format!("{d}/data/equity2.bin")),
             e3: Equity3::load(format!("{d}/data/equity3.bin")),
+            realize_oop: REALIZE_OOP,
         }
     }
 }
 
 pub const REALIZE_IP: f32 = 1.0;
-pub const REALIZE_OOP: f32 = 0.85;
+pub const REALIZE_OOP: f32 = 0.80;
 
 /// Raw equity shares of the alive players (sum 1), or None if the hand combination is impossible (weight 0).
 fn shares(hands: &[HandClass], t: &Tables) -> Option<Vec<f32>> {
@@ -69,7 +71,7 @@ pub fn payoff(t: &TerminalKind, invested: &[f32], alive: &[u8], hands: &[HandCla
                 };
                 let ip = (0..alive.len()).max_by_key(|&k| key(alive[k])).unwrap();
                 for (k, x) in s.iter_mut().enumerate() {
-                    *x *= if k == ip { REALIZE_IP } else { REALIZE_OOP };
+                    *x *= if k == ip { REALIZE_IP } else { eq.realize_oop };
                 }
                 let tot: f32 = s.iter().sum();
                 s.iter_mut().for_each(|x| *x /= tot);

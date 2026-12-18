@@ -1,7 +1,7 @@
 //! External-sampling Monte Carlo CFR with DCFR discounting, over real dealt cards.
 use crate::config::GameConfig;
 use crate::hands::{HandClass, NUM_CLASSES};
-use crate::terminal::{payoff, Tables};
+use crate::terminal::{payoff, payoff_into, Tables};
 use crate::tree::{Node, Tree};
 
 const C: usize = NUM_CLASSES;
@@ -12,6 +12,9 @@ const GAMMA: i32 = 2;
 pub struct Solution {
     /// `strategy[node][action][class]`: average strategy; empty for terminal nodes; unreached classes are uniform.
     pub strategy: Vec<Vec<[f32; 169]>>,
+    /// `reach[node][class]`: total average-strategy weight of that row (the `strategy` row before
+    /// normalizing); empty for terminal nodes. 0 = never reached; the site should grey these out.
+    pub reach: Vec<Vec<f32>>,
 }
 
 struct Cfr<'a> {
@@ -22,8 +25,9 @@ struct Cfr<'a> {
     row: Vec<usize>,
     regret: Vec<f32>,
     ssum: Vec<f32>,
-    /// DCFR clock per (node, class): how many times that row was updated.
+    /// DCFR clocks per (node, class): how many times that row's regret / strategy sum was updated.
     visits: Vec<u32>,
+    svisits: Vec<u32>,
     class_of: Vec<u8>,
     hands: [HandClass; 10],
     rng: u64,
@@ -67,13 +71,18 @@ impl Cfr<'_> {
         }
     }
 
-    /// Returns the traverser's net bb; `reach` = traverser's own probability of playing to this node.
-    fn walk(&mut self, node: usize, trav: usize, reach: f32) -> f32 {
+    /// Returns the traverser's net bb.
+    fn walk(&mut self, node: usize, trav: usize) -> f32 {
         let tree = self.tree;
         match &tree.nodes[node] {
             Node::Terminal { kind, invested, alive } => {
-                let hs: Vec<HandClass> = alive.iter().map(|&s| self.hands[s as usize]).collect();
-                payoff(kind, invested, alive, &hs, self.eq)[trav]
+                let mut hs = [HandClass(0); 10];
+                for (h, &s) in hs.iter_mut().zip(alive) {
+                    *h = self.hands[s as usize];
+                }
+                let mut out = [0f32; 10];
+                payoff_into(kind, invested, alive, &hs[..alive.len()], self.eq, &mut out);
+                out[trav]
             }
             Node::Decision { seat, actions, .. } => {
                 let n = actions.len();
@@ -81,7 +90,16 @@ impl Cfr<'_> {
                 let base = self.off[node] + c * n;
                 let mut sigma = [0f32; MAX_ACTIONS];
                 self.current(base, n, &mut sigma);
+                let vi = self.row[node] + c;
                 if *seat as usize != trav {
+                    // simple averaging (external sampling): opponent rows add their current strategy, linearly discounted
+                    self.svisits[vi] += 1;
+                    let t = self.svisits[vi] as f64;
+                    let keep = ((t - 1.0) / t).powi(GAMMA) as f32;
+                    for a in 0..n {
+                        let s = &mut self.ssum[base + a];
+                        *s = *s * keep + sigma[a];
+                    }
                     let u = self.uniform();
                     let mut acc = 0.0;
                     let mut pick = n - 1;
@@ -92,25 +110,21 @@ impl Cfr<'_> {
                             break;
                         }
                     }
-                    return self.walk(actions[pick].1, trav, reach);
+                    return self.walk(actions[pick].1, trav);
                 }
                 let mut v = [0f32; MAX_ACTIONS];
                 let mut node_v = 0.0;
                 for a in 0..n {
-                    v[a] = self.walk(actions[a].1, trav, reach * sigma[a]);
+                    v[a] = self.walk(actions[a].1, trav);
                     node_v += sigma[a] * v[a];
                 }
-                let vi = self.row[node] + c;
                 self.visits[vi] += 1;
                 let t = self.visits[vi] as f64;
                 let pos = (t.powf(ALPHA) / (t.powf(ALPHA) + 1.0)) as f32;
-                let keep = ((t - 1.0) / t).powi(GAMMA) as f32;
                 for a in 0..n {
+                    // discount the accumulated regret by its sign (beta = 0 -> 0.5), then add this iteration's
                     let r = &mut self.regret[base + a];
-                    *r += v[a] - node_v;
-                    *r *= if *r > 0.0 { pos } else { 0.5 }; // beta = 0
-                    let s = &mut self.ssum[base + a];
-                    *s = *s * keep + reach * sigma[a];
+                    *r = *r * if *r > 0.0 { pos } else { 0.5 } + (v[a] - node_v);
                 }
                 node_v
             }
@@ -125,7 +139,8 @@ impl Cfr<'_> {
 /// seat samples one action from its current strategy. Regrets and average-strategy sums live per
 /// (node, action, hand class). The DCFR "iteration number" t is each (node, class) row's own
 /// update count, so rarely reached rows are not discounted away between visits. The average
-/// strategy is accumulated at the traverser's own nodes, weighted by its own reach.
+/// strategy uses external-sampling simple averaging: each non-traverser row adds its current
+/// strategy when visited (sampling already weights by the others' reach), with its own gamma clock.
 ///
 /// Convergence to a Nash equilibrium is guaranteed only for 2 players; with 3+ players the
 /// result is an approximation (no equilibrium guarantee).
@@ -158,35 +173,37 @@ pub fn solve(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u32) -> Solution
         regret: vec![0.0; total],
         ssum: vec![0.0; total],
         visits: vec![0; rows],
+        svisits: vec![0; rows],
         class_of,
         hands: [HandClass(0); 10],
         rng: 0x9E37_79B9_7F4A_7C15,
     };
     for i in 0..iters as usize {
         s.deal(players);
-        s.walk(0, i % players, 1.0);
+        s.walk(0, i % players);
     }
-    let strategy = tree
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(i, nd)| match nd {
-            Node::Terminal { .. } => vec![],
-            Node::Decision { actions, .. } => {
-                let n = actions.len();
-                let mut out = vec![[0f32; 169]; n];
-                for c in 0..C {
-                    let r = &s.ssum[s.off[i] + c * n..s.off[i] + (c + 1) * n];
-                    let tot: f32 = r.iter().sum();
-                    for a in 0..n {
-                        out[a][c] = if tot > 0.0 { r[a] / tot } else { 1.0 / n as f32 };
-                    }
-                }
-                out
+    let (mut strategy, mut reach) = (vec![], vec![]);
+    for (i, nd) in tree.nodes.iter().enumerate() {
+        let Node::Decision { actions, .. } = nd else {
+            strategy.push(vec![]);
+            reach.push(vec![]);
+            continue;
+        };
+        let n = actions.len();
+        let mut out = vec![[0f32; 169]; n];
+        let mut tots = [0f32; 169];
+        for c in 0..C {
+            let r = &s.ssum[s.off[i] + c * n..s.off[i] + (c + 1) * n];
+            let tot: f32 = r.iter().sum();
+            tots[c] = tot;
+            for a in 0..n {
+                out[a][c] = if tot > 0.0 { r[a] / tot } else { 1.0 / n as f32 };
             }
-        })
-        .collect();
-    Solution { strategy }
+        }
+        strategy.push(out);
+        reach.push(tots.to_vec());
+    }
+    Solution { strategy, reach }
 }
 
 /// Values for player `p`'s classes: sum over opponent classes b of opp_reach[b] * w(a,b) * u_p(a,b),
@@ -248,4 +265,26 @@ pub fn exploitability_hu(tree: &Tree, cfg: &GameConfig, eq: &Tables, sol: &Solut
         })
         .sum();
     gap / 2.0 * 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Format, SizeSet};
+    use crate::tree::build_tree_with;
+
+    #[test]
+    fn reach_marks_unvisited_rows() {
+        let cfg = GameConfig { players: 2, stack_bb: 10.0, format: Format::Tournament, ante: false };
+        let sizes = SizeSet { open: vec![], threebet: vec![], fourbet: vec![], limp: false };
+        let tree = build_tree_with(&cfg, &sizes, 1000).unwrap();
+        let Node::Decision { actions, .. } = &tree.nodes[0] else { panic!() };
+        let bb = actions[1].1;
+        // one iteration, SB traverses: SB's root row is not averaged, BB's row is for exactly its dealt class
+        let sol = solve(&tree, &cfg, &Tables::load(), 1);
+        assert!(sol.reach[0].iter().all(|&x| x == 0.0));
+        assert_eq!(sol.reach[bb].iter().filter(|&&x| x > 0.0).count(), 1);
+        assert!(sol.strategy[0].iter().all(|a| a.iter().all(|&p| p == 0.5)));
+        assert!(sol.reach.iter().zip(&tree.nodes).all(|(r, n)| r.is_empty() == matches!(n, Node::Terminal { .. })));
+    }
 }

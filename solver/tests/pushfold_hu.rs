@@ -64,7 +64,7 @@ fn matches_published_nash_10bb() {
     assert!(expl < 0.5, "exploitability {expl}");
 }
 
-// ~9s in release. 200M iters: ~33s, push 158 / call 163, expl 0.094.
+// ~4s in release (was ~9s before the no-alloc hot path). 200M iters (old averaging): push 158 / call 163, expl 0.094.
 // Known gap: the exact Nash on our equity2 table (vector CFR+, expl ~0) matches the reference only
 // on 159/169 push classes (marginal hands like 74s/76o/53s vs J2s/Q5o), hence the push bar of 150.
 const ITERS: u32 = 50_000_000;

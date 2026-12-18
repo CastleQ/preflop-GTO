@@ -22,33 +22,38 @@ impl Tables {
 pub const REALIZE_IP: f32 = 1.0;
 pub const REALIZE_OOP: f32 = 0.80;
 
-/// Raw equity shares of the alive players (sum 1), or None if the hand combination is impossible (weight 0).
-fn shares(hands: &[HandClass], t: &Tables) -> Option<Vec<f32>> {
+/// Raw equity shares of the alive players into `out[..hands.len()]` (sum 1); false if the hand combination is impossible (weight 0).
+fn shares(hands: &[HandClass], t: &Tables, out: &mut [f32; 10]) -> bool {
     match hands.len() {
         2 => {
             let (e, w) = t.e2.get(hands[0], hands[1]);
-            (w > 0.0).then(|| vec![e, 1.0 - e])
+            out[0] = e;
+            out[1] = 1.0 - e;
+            w > 0.0
         }
         3 => {
             let (e, w) = t.e3.get(hands[0], hands[1], hands[2]);
-            (w > 0.0).then(|| e.to_vec())
+            out[..3].copy_from_slice(&e);
+            w > 0.0
         }
         n => {
             // shortcut: product of pairwise equities, not true multiway equity; fine for rare 4+-way pots.
-            let mut p = vec![1.0f32; n];
+            let p = &mut out[..n];
+            p.fill(1.0);
             for i in 0..n {
                 for j in 0..n {
                     if i != j {
                         let (e, w) = t.e2.get(hands[i], hands[j]);
                         if w <= 0.0 {
-                            return None;
+                            return false;
                         }
                         p[i] *= e;
                     }
                 }
             }
             let s: f32 = p.iter().sum();
-            (s > 0.0).then(|| p.iter().map(|x| x / s).collect())
+            p.iter_mut().for_each(|x| *x /= s);
+            s > 0.0
         }
     }
 }
@@ -56,19 +61,30 @@ fn shares(hands: &[HandClass], t: &Tables) -> Option<Vec<f32>> {
 /// Net bb per seat (length = invested.len(), sums to 0). `hands[k]` belongs to seat `alive[k]`.
 /// Returns an all-zero vector when the hand combination is impossible (equity weight 0); callers skip it by weight.
 pub fn payoff(t: &TerminalKind, invested: &[f32], alive: &[u8], hands: &[HandClass], eq: &Tables) -> Vec<f32> {
+    let mut out = [0f32; 10];
+    payoff_into(t, invested, alive, hands, eq, &mut out);
+    out[..invested.len()].to_vec()
+}
+
+/// Allocation-free `payoff`: writes net bb per seat into `out[..invested.len()]`.
+pub fn payoff_into(t: &TerminalKind, invested: &[f32], alive: &[u8], hands: &[HandClass], eq: &Tables, out: &mut [f32; 10]) {
     let n = invested.len();
     let pot: f32 = invested.iter().sum();
-    let mut share = vec![0.0f32; alive.len()];
+    let mut share = [0f32; 10];
     match t {
         TerminalKind::Uncontested => share[0] = 1.0,
         TerminalKind::AllIn | TerminalKind::SeeFlop => {
-            let Some(mut s) = shares(hands, eq) else { return vec![0.0; n] };
+            if !shares(hands, eq, &mut share) {
+                out[..n].fill(0.0);
+                return;
+            }
             if *t == TerminalKind::SeeFlop {
                 // postflop order: SB, BB, then the rest by seat index; heads-up the SB (button) is last.
                 let key = |seat: u8| -> i32 {
                     let s = seat as i32;
                     if n == 2 { if s == 0 { 10 } else { 0 } } else if s == n as i32 - 2 { 0 } else if s == n as i32 - 1 { 1 } else { s + 2 }
                 };
+                let s = &mut share[..alive.len()];
                 let ip = (0..alive.len()).max_by_key(|&k| key(alive[k])).unwrap();
                 for (k, x) in s.iter_mut().enumerate() {
                     *x *= if k == ip { REALIZE_IP } else { eq.realize_oop };
@@ -76,14 +92,14 @@ pub fn payoff(t: &TerminalKind, invested: &[f32], alive: &[u8], hands: &[HandCla
                 let tot: f32 = s.iter().sum();
                 s.iter_mut().for_each(|x| *x /= tot);
             }
-            share = s;
         }
     }
-    let mut out: Vec<f32> = invested.iter().map(|x| -x).collect();
+    for (o, x) in out.iter_mut().zip(invested) {
+        *o = -x;
+    }
     for (k, &seat) in alive.iter().enumerate() {
         out[seat as usize] += share[k] * pot;
     }
-    out
 }
 
 #[cfg(test)]
@@ -122,6 +138,22 @@ mod tests {
         let inv = [0.0, 0.0, 0.0, 3.0, 0.0, 3.0];
         let v = payoff(&TerminalKind::SeeFlop, &inv, &[3, 5], &[h("TT"), h("TT")], &t);
         assert!(v[3] > v[5]);
+    }
+
+    #[test]
+    fn payoff_into_matches_payoff() {
+        let t = Tables::load();
+        let cases: [(TerminalKind, Vec<f32>, Vec<u8>, Vec<HandClass>); 4] = [
+            (TerminalKind::AllIn, vec![9.0, 10.0], vec![0, 1], vec![h("AA"), h("KK")]),
+            (TerminalKind::SeeFlop, vec![0.0, 3.0, 0.5, 3.0], vec![1, 3], vec![h("AKs"), h("77")]),
+            (TerminalKind::SeeFlop, vec![3.0, 3.0, 3.0], vec![0, 1, 2], vec![h("AKs"), h("77"), h("QJs")]),
+            (TerminalKind::AllIn, vec![100.0; 4], vec![0, 1, 2, 3], vec![h("AA"), h("KK"), h("QQ"), h("JJ")]),
+        ];
+        for (k, inv, alive, hs) in &cases {
+            let mut out = [7f32; 10];
+            payoff_into(k, inv, alive, hs, &t, &mut out);
+            assert_eq!(&out[..inv.len()], &payoff(k, inv, alive, hs, &t)[..]);
+        }
     }
 
     #[test]

@@ -1,14 +1,19 @@
 use solver::cfr::solve;
-use solver::config::{Format, GameConfig};
+use solver::config::{Format, GameConfig, SizeSet};
 use solver::terminal::Tables;
-use solver::tree::{build_tree, Node};
+use solver::tree::{build_tree_with, Node};
 
 const STACKS: [f32; 10] = [10.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 60.0, 75.0, 100.0];
 
+fn sizes(format: Format, max_flop: u8) -> SizeSet {
+    SizeSet { max_flop, ..SizeSet::for_format(format) }
+}
+
 /// One table row per combination; returns the markdown table and a totals line.
-fn measure_table(max_nodes: usize) -> String {
-    let mut out = String::from("| 인원 | 형식 | 스택(bb) | 앤티 | 전체 노드 | 결정 노드 | 예상 결과 바이트 | 상태 |\n|---|---|---|---|---|---|---|---|\n");
+fn measure_table(max_nodes: usize, caps: &[u8]) -> String {
+    let mut out = String::from("| 플랍 최대 | 인원 | 형식 | 스택(bb) | 앤티 | 전체 노드 | 결정 노드 | 예상 결과 바이트 | 상태 |\n|---|---|---|---|---|---|---|---|---|\n");
     let (mut tot_nodes, mut tot_bytes, mut over) = (0usize, 0usize, 0usize);
+    for &cap in caps {
     for players in 2..=10u8 {
         for format in [Format::Cash, Format::Tournament] {
             for stack_bb in STACKS {
@@ -16,8 +21,8 @@ fn measure_table(max_nodes: usize) -> String {
                 for &ante in antes {
                     let cfg = GameConfig { players, stack_bb, format, ante };
                     let fmt = if format == Format::Cash { "캐시" } else { "토너" };
-                    let head = format!("| {players} | {fmt} | {stack_bb} | {} |", if ante { "켬" } else { "끔" });
-                    match build_tree(&cfg, max_nodes) {
+                    let head = format!("| {cap} | {players} | {fmt} | {stack_bb} | {} |", if ante { "켬" } else { "끔" });
+                    match build_tree_with(&cfg, &sizes(format, cap), max_nodes) {
                         Ok(t) => {
                             let (mut dec, mut bytes) = (0usize, 0usize);
                             for n in &t.nodes {
@@ -32,6 +37,7 @@ fn measure_table(max_nodes: usize) -> String {
             }
         }
     }
+    }
     out += &format!("\n합계(ok 행): 노드 {tot_nodes}, 결과 {tot_bytes} 바이트 ({:.2} GB), 상한 초과 {over}행\n", tot_bytes as f64 / 1e9);
     out
 }
@@ -45,12 +51,12 @@ fn peak_mb() -> String {
         .map_or("unknown".into(), |kb| format!("{} MB", kb / 1024))
 }
 
-fn solve_sample(iters: u32, max_nodes: usize) {
+fn solve_sample(iters: u32, max_nodes: usize, cap: u8, players_list: &[u8]) {
     let eq = Tables::load();
-    println!("\n## 표본 계산 ({iters}회, 100bb 캐시; 메모리는 샘플별 VmHWM, 리눅스 전용)");
-    for players in [2u8, 6, 9] {
+    println!("\n## 표본 계산 ({iters}회, 100bb 캐시, 플랍 최대 {cap}명; 메모리는 샘플별 VmHWM, 리눅스 전용)");
+    for &players in players_list {
         let cfg = GameConfig { players, stack_bb: 100.0, format: Format::Cash, ante: false };
-        let Ok(tree) = build_tree(&cfg, max_nodes) else { println!("- {players}인: 상한 초과, 건너뜀"); continue };
+        let Ok(tree) = build_tree_with(&cfg, &sizes(Format::Cash, cap), max_nodes) else { println!("- {players}인: 상한 초과, 건너뜀"); continue };
         reset_peak();
         let t = std::time::Instant::now();
         let _ = solve(&tree, &cfg, &eq, iters);
@@ -58,13 +64,17 @@ fn solve_sample(iters: u32, max_nodes: usize) {
     }
 }
 
-/// Usage: measure --max-nodes <n> [--solve-sample <iters>]
+/// Usage: measure --max-nodes <n> [--caps 3,4] [--no-table] [--solve-sample <iters> --players 2,6,9]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let get = |k: &str| args.iter().position(|a| a == k).map(|i| args.get(i + 1).unwrap_or_else(|| panic!("{k} 값 필요")).clone());
     let max_nodes: usize = get("--max-nodes").expect("--max-nodes <n> 필요").parse().expect("숫자 필요");
-    print!("{}", measure_table(max_nodes));
-    if let Some(v) = get("--solve-sample") { solve_sample(v.parse().expect("--solve-sample <u32> 필요"), max_nodes); }
+    let list = |k: &str, d: &str| -> Vec<u8> { get(k).unwrap_or(d.into()).split(',').map(|x| x.parse().expect("숫자 목록 필요")).collect() };
+    let caps = list("--caps", "3,4");
+    if !args.iter().any(|a| a == "--no-table") { print!("{}", measure_table(max_nodes, &caps)); }
+    if let Some(v) = get("--solve-sample") {
+        for &cap in &caps { solve_sample(v.parse().expect("--solve-sample <u32> 필요"), max_nodes, cap, &list("--players", "2,6,9")); }
+    }
 }
 
 #[cfg(test)]
@@ -73,8 +83,8 @@ mod tests {
 
     #[test]
     fn too_big_is_reported_not_crash() {
-        let out = measure_table(1000);
-        let row = out.lines().find(|l| l.starts_with("| 10 | 캐시 | 100 |")).expect("row");
+        let out = measure_table(1000, &[3]);
+        let row = out.lines().find(|l| l.starts_with("| 3 | 10 | 캐시 | 100 |")).expect("row");
         assert!(row.contains("상한 초과"), "{row}");
     }
 }

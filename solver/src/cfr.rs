@@ -276,7 +276,7 @@ mod tests {
     #[test]
     fn reach_marks_unvisited_rows() {
         let cfg = GameConfig { players: 2, stack_bb: 10.0, format: Format::Tournament, ante: false };
-        let sizes = SizeSet { open: vec![], threebet: vec![], fourbet: vec![], limp: false };
+        let sizes = SizeSet { open: vec![], threebet: vec![], fourbet: vec![], limp: false, max_flop: 3 };
         let tree = build_tree_with(&cfg, &sizes, 1000).unwrap();
         let Node::Decision { actions, .. } = &tree.nodes[0] else { panic!() };
         let bb = actions[1].1;

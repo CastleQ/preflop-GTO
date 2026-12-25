@@ -18,6 +18,8 @@ pub struct SizeSet {
     pub threebet: Vec<f32>,
     pub fourbet: Vec<f32>,
     pub limp: bool,
+    /// Max players seeing the flop via calls: a new entrant (not BB) may call only while fewer than max_flop-1 have entered.
+    pub max_flop: u8,
 }
 
 impl SizeSet {
@@ -28,12 +30,14 @@ impl SizeSet {
                 threebet: vec![3.0, 4.0],
                 fourbet: vec![2.2],
                 limp: true,
+                max_flop: 3,
             },
             Format::Cash => SizeSet {
                 open: vec![2.0, 2.5, 3.0, 4.0, 5.0],
                 threebet: vec![3.0, 4.0, 5.0],
                 fourbet: vec![2.0, 3.0, 4.0],
                 limp: true,
+                max_flop: 3,
             },
         }
     }

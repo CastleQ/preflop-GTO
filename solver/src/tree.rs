@@ -30,10 +30,8 @@ pub struct Tree {
 #[derive(Debug)]
 pub struct TreeTooBig;
 
-/// Fraction of the starting stack at which a raise becomes all-in.
-const ALLIN_FRAC: f32 = 0.67;
-/// Max players seeing the flop: a non-BB player may call only if fewer than this many have voluntarily entered (players already in may always call).
-const FLOP_CAP: u8 = 2;
+/// A raise this close to the full stack is merged into all-in (near-identical choice); all-in is always offered.
+const ALLIN_FRAC: f32 = 0.9;
 
 #[derive(Clone, Copy)]
 struct St {
@@ -91,13 +89,14 @@ impl B<'_> {
         } else {
             a.push(Action::Check);
         }
-        if owe > 0.0 && (s == self.bb() || st.entered[s] || st.vol < FLOP_CAP) && (st.level > 0 || self.sizes.limp) {
+        if owe > 0.0 && (s == self.bb() || st.entered[s] || st.vol + 1 < self.sizes.max_flop) && (st.level > 0 || self.sizes.limp) {
             a.push(Action::Call);
         }
         let others_live = (0..self.n).any(|o| o != s && !st.folded[o] && !st.allin[o]);
         if others_live && cap > st.cur {
             let cands: Vec<f32> = match st.level {
-                0 => self.sizes.open.clone(),
+                // over limpers (vol counts them at level 0) every open size grows by 1bb per limper
+                0 => self.sizes.open.iter().map(|x| x + st.vol as f32).collect(),
                 1 => self.sizes.threebet.iter().map(|m| m * st.cur).collect(),
                 2 => self.sizes.fourbet.iter().map(|m| m * st.cur).collect(),
                 _ => vec![],
@@ -238,7 +237,7 @@ mod tests {
     }
     #[test]
     fn short_stack_collapses() {
-        let a = root_actions(cfg(2, 2.5, Format::Tournament, false));
+        let a = root_actions(cfg(2, 2.2, Format::Tournament, false));
         assert_eq!(a, vec![Action::Fold, Action::Call, Action::AllIn]);
     }
     #[test]
@@ -351,6 +350,31 @@ mod tests {
         assert!(!acts(&t, i).contains(&Action::Call));
         let i = child(&t, i, Action::Fold);
         assert!(acts(&t, i).contains(&Action::Call));
+    }
+    #[test]
+    fn iso_sizes_grow_per_limper() {
+        let t = build_tree(&cfg(6, 100.0, Format::Cash, false), 10_000_000).unwrap();
+        let i = walk(&t, &[Action::Call]);
+        assert_eq!(acts(&t, i), vec![Action::Fold, Action::Call, Action::Raise(3.0), Action::Raise(3.5), Action::Raise(4.0), Action::Raise(5.0), Action::Raise(6.0), Action::AllIn]);
+    }
+    #[test]
+    fn near_stack_raise_merges() {
+        // 4bet 4x of a 12.5 3bet = 50: kept at 100bb, dropped at 55bb (>= 0.9 * 55)
+        let t = build_tree(&cfg(6, 100.0, Format::Cash, false), 10_000_000).unwrap();
+        let path = [Action::Raise(2.5), Action::Raise(12.5), Action::Fold, Action::Fold, Action::Fold, Action::Fold];
+        assert!(acts(&t, walk(&t, &path)).contains(&Action::Raise(50.0)));
+        let t = build_tree(&cfg(6, 55.0, Format::Cash, false), 10_000_000).unwrap();
+        assert!(!acts(&t, walk(&t, &path)).contains(&Action::Raise(50.0)));
+    }
+    #[test]
+    fn flop_cap_four() {
+        let mut s = SizeSet::for_format(Format::Cash);
+        s.max_flop = 4;
+        let t = build_tree_with(&cfg(9, 100.0, Format::Cash, false), &s, 100_000_000).unwrap();
+        let i = walk(&t, &[Action::Call, Action::Call]);
+        assert!(acts(&t, i).contains(&Action::Call));
+        let i = child(&t, i, Action::Call);
+        assert!(!acts(&t, i).contains(&Action::Call));
     }
     #[test]
     fn no_limp_forbids_sb_limp() {

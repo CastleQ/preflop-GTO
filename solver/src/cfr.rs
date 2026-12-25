@@ -31,6 +31,22 @@ struct Cfr<'a> {
     class_of: Vec<u8>,
     hands: [HandClass; 10],
     rng: u64,
+    bf16: bool,
+}
+
+/// Solver options; `Opts::default()` is what `solve` uses.
+#[derive(Clone, Copy)]
+pub struct Opts {
+    pub seed: u64,
+    /// Experiment: round every regret / strategy-sum write to bfloat16 (stochastic rounding),
+    /// to measure what half-size storage would do to the result. Storage itself stays f32.
+    pub bf16: bool,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts { seed: 0x9E37_79B9_7F4A_7C15, bf16: false }
+    }
 }
 
 impl Cfr<'_> {
@@ -39,6 +55,15 @@ impl Cfr<'_> {
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
         self.rng
+    }
+    /// bfloat16 = top 16 bits of an f32; adding random low bits before truncating rounds up with
+    /// probability equal to the dropped fraction, so small increments are not lost on average.
+    fn q(&mut self, x: f32) -> f32 {
+        if !self.bf16 {
+            return x;
+        }
+        let r = (self.next() >> 48) as u32;
+        f32::from_bits(x.to_bits().wrapping_add(r) & 0xFFFF_0000)
     }
     fn uniform(&mut self) -> f32 {
         (self.next() >> 40) as f32 / (1u64 << 24) as f32
@@ -97,8 +122,8 @@ impl Cfr<'_> {
                     let t = self.svisits[vi] as f64;
                     let keep = ((t - 1.0) / t).powi(GAMMA) as f32;
                     for a in 0..n {
-                        let s = &mut self.ssum[base + a];
-                        *s = *s * keep + sigma[a];
+                        let x = self.ssum[base + a] * keep + sigma[a];
+                        self.ssum[base + a] = self.q(x);
                     }
                     let u = self.uniform();
                     let mut acc = 0.0;
@@ -123,8 +148,9 @@ impl Cfr<'_> {
                 let pos = (t.powf(ALPHA) / (t.powf(ALPHA) + 1.0)) as f32;
                 for a in 0..n {
                     // discount the accumulated regret by its sign (beta = 0 -> 0.5), then add this iteration's
-                    let r = &mut self.regret[base + a];
-                    *r = *r * if *r > 0.0 { pos } else { 0.5 } + (v[a] - node_v);
+                    let r = self.regret[base + a];
+                    let x = r * if r > 0.0 { pos } else { 0.5 } + (v[a] - node_v);
+                    self.regret[base + a] = self.q(x);
                 }
                 node_v
             }
@@ -145,6 +171,10 @@ impl Cfr<'_> {
 /// Convergence to a Nash equilibrium is guaranteed only for 2 players; with 3+ players the
 /// result is an approximation (no equilibrium guarantee).
 pub fn solve(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u32) -> Solution {
+    solve_with(tree, cfg, eq, iters, Opts::default())
+}
+
+pub fn solve_with(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u32, opts: Opts) -> Solution {
     let players = cfg.players as usize;
     let (mut off, mut row) = (vec![usize::MAX; tree.nodes.len()], vec![usize::MAX; tree.nodes.len()]);
     let (mut total, mut rows) = (0usize, 0usize);
@@ -176,7 +206,8 @@ pub fn solve(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u32) -> Solution
         svisits: vec![0; rows],
         class_of,
         hands: [HandClass(0); 10],
-        rng: 0x9E37_79B9_7F4A_7C15,
+        rng: opts.seed | 1,
+        bf16: opts.bf16,
     };
     for i in 0..iters as usize {
         s.deal(players);

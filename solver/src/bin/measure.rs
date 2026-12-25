@@ -69,8 +69,8 @@ fn solve_sample(iters: u32, max_nodes: usize, cap: u8, players_list: &[u8]) {
         let cfg = GameConfig { players, stack_bb: 100.0, format: Format::Cash, ante: false };
         let Ok(tree) = build_tree_with(&cfg, &sizes(Format::Cash, cap), max_nodes) else { println!("- {players}인: 상한 초과, 건너뜀"); continue };
         let need = solve_bytes(&tree);
-        // tree itself also lives in RAM, so leave 20% headroom
-        if mem_available().is_some_and(|a| need as f64 > a as f64 * 0.8) {
+        // measured peak is 1.7-2x the regret+sum arrays (tree, result copy), so require 2x
+        if mem_available().is_some_and(|a| need as f64 * 2.0 > a as f64 * 0.9) {
             println!("- {players}인: 노드 {}, 계산 메모리 약 {:.1} GB 필요 → 이 기계 여유 메모리 부족, 건너뜀", tree.nodes.len(), need as f64 / 1e9);
             continue;
         }

@@ -51,16 +51,33 @@ fn peak_mb() -> String {
         .map_or("unknown".into(), |kb| format!("{} MB", kb / 1024))
 }
 
+/// Bytes solve() needs for regret + strategy sums (f32 each) per node/action/class.
+fn solve_bytes(t: &solver::tree::Tree) -> u64 {
+    t.nodes.iter().map(|n| if let Node::Decision { actions, .. } = n { actions.len() as u64 * 169 * 8 } else { 0 }).sum()
+}
+
+/// Linux only: MemAvailable in bytes, None if unreadable.
+fn mem_available() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    Some(s.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
+}
+
 fn solve_sample(iters: u32, max_nodes: usize, cap: u8, players_list: &[u8]) {
     let eq = Tables::load();
     println!("\n## 표본 계산 ({iters}회, 100bb 캐시, 플랍 최대 {cap}명; 메모리는 샘플별 VmHWM, 리눅스 전용)");
     for &players in players_list {
         let cfg = GameConfig { players, stack_bb: 100.0, format: Format::Cash, ante: false };
         let Ok(tree) = build_tree_with(&cfg, &sizes(Format::Cash, cap), max_nodes) else { println!("- {players}인: 상한 초과, 건너뜀"); continue };
+        let need = solve_bytes(&tree);
+        // tree itself also lives in RAM, so leave 20% headroom
+        if mem_available().is_some_and(|a| need as f64 > a as f64 * 0.8) {
+            println!("- {players}인: 노드 {}, 계산 메모리 약 {:.1} GB 필요 → 이 기계 여유 메모리 부족, 건너뜀", tree.nodes.len(), need as f64 / 1e9);
+            continue;
+        }
         reset_peak();
         let t = std::time::Instant::now();
         let _ = solve(&tree, &cfg, &eq, iters);
-        println!("- {players}인: 노드 {}, {:.1}초, 최대 메모리 {}", tree.nodes.len(), t.elapsed().as_secs_f64(), peak_mb());
+        println!("- {players}인: 노드 {}, {:.1}초 ({:.2}초/10만 회), 계산 메모리 예상 {:.2} GB, 최대 메모리 {}", tree.nodes.len(), t.elapsed().as_secs_f64(), t.elapsed().as_secs_f64() * 1e5 / iters as f64, need as f64 / 1e9, peak_mb());
     }
 }
 

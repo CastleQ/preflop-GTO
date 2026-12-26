@@ -9,6 +9,30 @@ const MAX_ACTIONS: usize = 16;
 const ALPHA: f64 = 1.5;
 const GAMMA: i32 = 2;
 
+/// Reads one bf16 entry (the top 16 bits of an f32).
+fn get(v: &[u16], i: usize) -> f32 {
+    f32::from_bits((v[i] as u32) << 16)
+}
+
+fn xorshift(rng: &mut u64) -> u64 {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    *rng
+}
+
+/// Adding random low bits before truncating rounds up with probability equal to the dropped
+/// fraction, so small increments are not lost on average.
+fn to_bf16(x: f32, rng: &mut u64) -> u16 {
+    let r = (xorshift(rng) >> 48) as u32;
+    (x.to_bits().wrapping_add(r) >> 16) as u16
+}
+
+/// Number of (decision node, action, hand class) entries; `solve` keeps two bf16 (4 bytes) per entry.
+pub fn entries(tree: &Tree) -> u64 {
+    tree.nodes.iter().map(|n| if let Node::Decision { actions, .. } = n { (actions.len() * C) as u64 } else { 0 }).sum()
+}
+
 pub struct Solution {
     /// `strategy[node][action][class]`: average strategy; empty for terminal nodes; unreached classes are uniform.
     pub strategy: Vec<Vec<[f32; 169]>>,
@@ -23,15 +47,15 @@ struct Cfr<'a> {
     /// Per node: start of its rows in `regret`/`ssum` (row = one class, `n_actions` wide) and in `visits`. usize::MAX for terminals.
     off: Vec<usize>,
     row: Vec<usize>,
-    regret: Vec<f32>,
-    ssum: Vec<f32>,
+    /// bf16 bits.
+    regret: Vec<u16>,
+    ssum: Vec<u16>,
     /// DCFR clocks per (node, class): how many times that row's regret / strategy sum was updated.
     visits: Vec<u32>,
     svisits: Vec<u32>,
     class_of: Vec<u8>,
     hands: [HandClass; 10],
     rng: u64,
-    bf16: bool,
     frozen: Vec<bool>,
 }
 
@@ -39,9 +63,6 @@ struct Cfr<'a> {
 #[derive(Clone, Copy)]
 pub struct Opts {
     pub seed: u64,
-    /// Experiment: round every regret / strategy-sum write to bfloat16 (stochastic rounding),
-    /// to measure what half-size storage would do to the result. Storage itself stays f32.
-    pub bf16: bool,
     /// Experiment: at iteration `.0`, freeze every node reached with probability below `.1` at its
     /// current average strategy (rounded to 1/255 steps, as 1-byte storage would). Frozen nodes stop
     /// updating and the traverser samples them instead of exploring every action.
@@ -50,25 +71,13 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { seed: 0x9E37_79B9_7F4A_7C15, bf16: false, freeze: None }
+        Opts { seed: 0x9E37_79B9_7F4A_7C15, freeze: None }
     }
 }
 
 impl Cfr<'_> {
     fn next(&mut self) -> u64 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        self.rng
-    }
-    /// bfloat16 = top 16 bits of an f32; adding random low bits before truncating rounds up with
-    /// probability equal to the dropped fraction, so small increments are not lost on average.
-    fn q(&mut self, x: f32) -> f32 {
-        if !self.bf16 {
-            return x;
-        }
-        let r = (self.next() >> 48) as u32;
-        f32::from_bits(x.to_bits().wrapping_add(r) & 0xFFFF_0000)
+        xorshift(&mut self.rng)
     }
     fn uniform(&mut self) -> f32 {
         (self.next() >> 40) as f32 / (1u64 << 24) as f32
@@ -94,10 +103,10 @@ impl Cfr<'_> {
 
     /// Regret matching on the row's positive regrets (uniform if none).
     fn current(&self, base: usize, n: usize, out: &mut [f32; MAX_ACTIONS]) {
-        let r = &self.regret[base..base + n];
-        let tot: f32 = r.iter().map(|x| x.max(0.0)).sum();
+        let r: [f32; MAX_ACTIONS] = std::array::from_fn(|a| if a < n { get(&self.regret, base + a).max(0.0) } else { 0.0 });
+        let tot: f32 = r[..n].iter().sum();
         for a in 0..n {
-            out[a] = if tot > 0.0 { r[a].max(0.0) / tot } else { 1.0 / n as f32 };
+            out[a] = if tot > 0.0 { r[a] / tot } else { 1.0 / n as f32 };
         }
     }
 
@@ -129,8 +138,8 @@ impl Cfr<'_> {
                         let t = self.svisits[vi] as f64;
                         let keep = ((t - 1.0) / t).powi(GAMMA) as f32;
                         for a in 0..n {
-                            let x = self.ssum[base + a] * keep + sigma[a];
-                            self.ssum[base + a] = self.q(x);
+                            let x = get(&self.ssum, base + a) * keep + sigma[a];
+                            self.ssum[base + a] = to_bf16(x, &mut self.rng);
                         }
                     }
                     let u = self.uniform();
@@ -156,9 +165,9 @@ impl Cfr<'_> {
                 let pos = (t.powf(ALPHA) / (t.powf(ALPHA) + 1.0)) as f32;
                 for a in 0..n {
                     // discount the accumulated regret by its sign (beta = 0 -> 0.5), then add this iteration's
-                    let r = self.regret[base + a];
+                    let r = get(&self.regret, base + a);
                     let x = r * if r > 0.0 { pos } else { 0.5 } + (v[a] - node_v);
-                    self.regret[base + a] = self.q(x);
+                    self.regret[base + a] = to_bf16(x, &mut self.rng);
                 }
                 node_v
             }
@@ -208,14 +217,13 @@ pub fn solve_with(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u64, opts: 
         eq,
         off,
         row,
-        regret: vec![0.0; total],
-        ssum: vec![0.0; total],
+        regret: vec![0; total],
+        ssum: vec![0; total],
         visits: vec![0; rows],
         svisits: vec![0; rows],
         class_of,
         hands: [HandClass(0); 10],
         rng: opts.seed | 1,
-        bf16: opts.bf16,
         frozen: vec![false; tree.nodes.len()],
     };
     for i in 0..iters {
@@ -243,8 +251,9 @@ impl Cfr<'_> {
             let mut out = vec![[0f32; 169]; n];
             let mut tots = [0f32; 169];
             for c in 0..C {
-                let r = &self.ssum[self.off[i] + c * n..self.off[i] + (c + 1) * n];
-                let tot: f32 = r.iter().sum();
+                let base = self.off[i] + c * n;
+                let r: [f32; MAX_ACTIONS] = std::array::from_fn(|a| if a < n { get(&self.ssum, base + a) } else { 0.0 });
+                let tot: f32 = r[..n].iter().sum();
                 tots[c] = tot;
                 for a in 0..n {
                     out[a][c] = if tot > 0.0 { r[a] / tot } else { 1.0 / n as f32 };
@@ -269,9 +278,10 @@ impl Cfr<'_> {
             for c in 0..C {
                 for a in 0..n {
                     let p = (sol.strategy[i][a][c] * 255.0).round() / 255.0;
-                    // regret-matching on non-negative "regrets" returns exactly this distribution
-                    self.regret[self.off[i] + c * n + a] = p;
-                    self.ssum[self.off[i] + c * n + a] = p;
+                    // regret-matching on non-negative "regrets" returns this distribution (to bf16 precision)
+                    let v = to_bf16(p, &mut self.rng);
+                    self.regret[self.off[i] + c * n + a] = v;
+                    self.ssum[self.off[i] + c * n + a] = v;
                 }
             }
         }
@@ -373,6 +383,17 @@ mod tests {
     use super::*;
     use crate::config::{Format, SizeSet};
     use crate::tree::build_tree_with;
+
+    #[test]
+    fn bf16_roundtrip_unbiased() {
+        // bf16 steps near 8 are 0.0625, so round-to-nearest would drop every 1e-3 increment
+        let mut rng = Opts::default().seed;
+        let mut v = [to_bf16(1.0, &mut rng)];
+        for _ in 0..10_000 {
+            v[0] = to_bf16(get(&v, 0) + 1e-3, &mut rng);
+        }
+        assert!((get(&v, 0) - 11.0).abs() < 0.3, "{}", get(&v, 0));
+    }
 
     #[test]
     fn reach_marks_unvisited_rows() {

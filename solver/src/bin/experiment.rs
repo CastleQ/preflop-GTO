@@ -1,5 +1,5 @@
 //! Experiments that decide how Plan 2 saves memory. All on 100bb cash, flop cap 3.
-//! Usage: experiment <precision|foldreuse|reach|solve|compare> --iters <n> [--full]
+//! Usage: experiment <foldreuse|reach|solve|compare> --iters <n> [--full]
 //! (default tree = DEEPFOLD-compare sizes: open 2.5/3, no limp; --full = all cash sizes + limps)
 use solver::cfr::{reach_probs, solve_with, Opts, Solution};
 use solver::config::{Format, GameConfig, SizeSet};
@@ -135,15 +135,6 @@ fn main() {
     let seed2 = Opts { seed: 12345, ..Opts::default() };
     let t0 = std::time::Instant::now();
     match args[1].as_str() {
-        "precision" => {
-            let tree = build_tree_with(&cfg(6), &sizes(full), 30_000_000).unwrap();
-            let a = solve_with(&tree, &cfg(6), &eq, iters, Opts::default());
-            let b = solve_with(&tree, &cfg(6), &eq, iters, seed2);
-            let h = solve_with(&tree, &cfg(6), &eq, iters, Opts { bf16: true, ..Opts::default() });
-            let w = reach(&tree, &a, 6);
-            report("기준(같은 방식, 다른 난수)", diff(&tree, &b, 0, &tree, &a, 0, &w));
-            report("작게 저장(bf16)", diff(&tree, &h, 0, &tree, &a, 0, &w));
-        }
         "foldreuse" => {
             let t7 = build_tree_with(&cfg(7), &sizes(full), 30_000_000).unwrap();
             let t6 = build_tree_with(&cfg(6), &sizes(full), 30_000_000).unwrap();

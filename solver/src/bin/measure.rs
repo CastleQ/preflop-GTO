@@ -51,9 +51,9 @@ fn peak_mb() -> String {
         .map_or("unknown".into(), |kb| format!("{} MB", kb / 1024))
 }
 
-/// Bytes solve() needs for regret + strategy sums (f32 each) per node/action/class.
+/// Bytes solve() needs for regret + strategy sums (bf16 each).
 fn solve_bytes(t: &solver::tree::Tree) -> u64 {
-    t.nodes.iter().map(|n| if let Node::Decision { actions, .. } = n { actions.len() as u64 * 169 * 8 } else { 0 }).sum()
+    solver::cfr::entries(t) * 4
 }
 
 /// Linux only: MemAvailable in bytes, None if unreadable.
@@ -69,8 +69,8 @@ fn solve_sample(iters: u64, max_nodes: usize, cap: u8, players_list: &[u8]) {
         let cfg = GameConfig { players, stack_bb: 100.0, format: Format::Cash, ante: false };
         let Ok(tree) = build_tree_with(&cfg, &sizes(Format::Cash, cap), max_nodes) else { println!("- {players}인: 상한 초과, 건너뜀"); continue };
         let need = solve_bytes(&tree);
-        // measured peak is 1.7-2x the regret+sum arrays (tree, result copy), so require 2x
-        if mem_available().is_some_and(|a| need as f64 * 2.0 > a as f64 * 0.9) {
+        // measured peak is 2.2-2.45x the regret+sum arrays (tree, f32 result copy), so require 2.5x
+        if mem_available().is_some_and(|a| need as f64 * 2.5 > a as f64 * 0.9) {
             println!("- {players}인: 노드 {}, 계산 메모리 약 {:.1} GB 필요 → 이 기계 여유 메모리 부족, 건너뜀", tree.nodes.len(), need as f64 / 1e9);
             continue;
         }

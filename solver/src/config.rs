@@ -20,8 +20,9 @@ pub struct SizeSet {
     pub limp: bool,
     /// Max players seeing the flop via calls: a new entrant (not BB) may call only while fewer than max_flop-1 have entered.
     pub max_flop: u8,
-    /// 3+ players: replace the first seat's Fold subtree with an `Elsewhere` terminal; that line is
-    /// the (N-1)-player table, solved separately.
+    /// 4+ players: replace the first seat's Fold subtree with an `Elsewhere` terminal; that line is
+    /// the (N-1)-player table, solved separately. The 3-player fold line differs from HU because of
+    /// postflop position, so 3 players are never cut.
     pub cut_first_fold: bool,
 }
 

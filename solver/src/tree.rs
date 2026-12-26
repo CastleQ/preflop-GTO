@@ -148,7 +148,7 @@ impl B<'_> {
         let idx = self.push(Node::Decision { seat: s as u8, actions: vec![], pot })?;
         let mut out = vec![];
         for act in self.actions(st, s) {
-            let child = if idx == 0 && act == Action::Fold && self.sizes.cut_first_fold && self.n >= 3 {
+            let child = if idx == 0 && act == Action::Fold && self.sizes.cut_first_fold && self.n >= 4 {
                 self.push(Node::Terminal { kind: TerminalKind::Elsewhere, invested: vec![0.0; self.n], alive: vec![] })?
             } else {
                 let ns = self.apply(st, s, act);
@@ -394,7 +394,7 @@ mod tests {
         for (format, stack, ante) in [(Format::Cash, 100.0, false), (Format::Tournament, 20.0, true)] {
             let mut s = SizeSet::for_format(format);
             let len = |p: u8, s: &SizeSet| build_tree_with(&cfg(p, stack, format, ante), s, 100_000_000).unwrap().nodes.len();
-            for p in 3..=7u8 {
+            for p in 4..=7u8 {
                 let full = len(p, &s);
                 let smaller = len(p - 1, &s);
                 s.cut_first_fold = true;

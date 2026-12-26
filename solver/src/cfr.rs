@@ -147,8 +147,8 @@ impl Cfr<'_> {
                             self.ssum[base + a] = to_bf16(x, &mut self.rng);
                         }
                     }
-                    // Elsewhere is only ever a Fold child, and Fold is always the first action
-                    let cut = *seat as usize != trav && matches!(tree.nodes[actions[0].1], Node::Terminal { kind: TerminalKind::Elsewhere, .. });
+                    // Elsewhere is only ever the root's Fold child, and Fold is always the first action
+                    let cut = node == 0 && *seat as usize != trav && matches!(tree.nodes[actions[0].1], Node::Terminal { kind: TerminalKind::Elsewhere, .. });
                     // sample only the actions solved here; `keep` (= 1 - P(Elsewhere)) corrects for skipping it,
                     // so this player's range below stays the unconditioned one
                     let (first, keep) = if cut { (1, 1.0 - sigma[0]) } else { (0, 1.0) };

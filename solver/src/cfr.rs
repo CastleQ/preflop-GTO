@@ -32,6 +32,7 @@ struct Cfr<'a> {
     hands: [HandClass; 10],
     rng: u64,
     bf16: bool,
+    frozen: Vec<bool>,
 }
 
 /// Solver options; `Opts::default()` is what `solve` uses.
@@ -41,11 +42,15 @@ pub struct Opts {
     /// Experiment: round every regret / strategy-sum write to bfloat16 (stochastic rounding),
     /// to measure what half-size storage would do to the result. Storage itself stays f32.
     pub bf16: bool,
+    /// Experiment: at iteration `.0`, freeze every node reached with probability below `.1` at its
+    /// current average strategy (rounded to 1/255 steps, as 1-byte storage would). Frozen nodes stop
+    /// updating and the traverser samples them instead of exploring every action.
+    pub freeze: Option<(u32, f32)>,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { seed: 0x9E37_79B9_7F4A_7C15, bf16: false }
+        Opts { seed: 0x9E37_79B9_7F4A_7C15, bf16: false, freeze: None }
     }
 }
 
@@ -116,14 +121,17 @@ impl Cfr<'_> {
                 let mut sigma = [0f32; MAX_ACTIONS];
                 self.current(base, n, &mut sigma);
                 let vi = self.row[node] + c;
-                if *seat as usize != trav {
+                let frozen = self.frozen[node];
+                if *seat as usize != trav || frozen {
                     // simple averaging (external sampling): opponent rows add their current strategy, linearly discounted
-                    self.svisits[vi] += 1;
-                    let t = self.svisits[vi] as f64;
-                    let keep = ((t - 1.0) / t).powi(GAMMA) as f32;
-                    for a in 0..n {
-                        let x = self.ssum[base + a] * keep + sigma[a];
-                        self.ssum[base + a] = self.q(x);
+                    if !frozen {
+                        self.svisits[vi] += 1;
+                        let t = self.svisits[vi] as f64;
+                        let keep = ((t - 1.0) / t).powi(GAMMA) as f32;
+                        for a in 0..n {
+                            let x = self.ssum[base + a] * keep + sigma[a];
+                            self.ssum[base + a] = self.q(x);
+                        }
                     }
                     let u = self.uniform();
                     let mut acc = 0.0;
@@ -208,33 +216,95 @@ pub fn solve_with(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u32, opts: 
         hands: [HandClass(0); 10],
         rng: opts.seed | 1,
         bf16: opts.bf16,
+        frozen: vec![false; tree.nodes.len()],
     };
     for i in 0..iters as usize {
+        if opts.freeze.is_some_and(|(at, _)| at as usize == i) {
+            s.freeze(players, opts.freeze.unwrap().1);
+        }
         s.deal(players);
         s.walk(0, i % players);
     }
-    let (mut strategy, mut reach) = (vec![], vec![]);
-    for (i, nd) in tree.nodes.iter().enumerate() {
-        let Node::Decision { actions, .. } = nd else {
-            strategy.push(vec![]);
-            reach.push(vec![]);
-            continue;
-        };
-        let n = actions.len();
-        let mut out = vec![[0f32; 169]; n];
-        let mut tots = [0f32; 169];
-        for c in 0..C {
-            let r = &s.ssum[s.off[i] + c * n..s.off[i] + (c + 1) * n];
-            let tot: f32 = r.iter().sum();
-            tots[c] = tot;
-            for a in 0..n {
-                out[a][c] = if tot > 0.0 { r[a] / tot } else { 1.0 / n as f32 };
+    // regrets are not needed for the result; free them before building it to lower peak memory
+    s.regret = vec![];
+    s.extract()
+}
+
+impl Cfr<'_> {
+    fn extract(&self) -> Solution {
+        let (mut strategy, mut reach) = (vec![], vec![]);
+        for (i, nd) in self.tree.nodes.iter().enumerate() {
+            let Node::Decision { actions, .. } = nd else {
+                strategy.push(vec![]);
+                reach.push(vec![]);
+                continue;
+            };
+            let n = actions.len();
+            let mut out = vec![[0f32; 169]; n];
+            let mut tots = [0f32; 169];
+            for c in 0..C {
+                let r = &self.ssum[self.off[i] + c * n..self.off[i] + (c + 1) * n];
+                let tot: f32 = r.iter().sum();
+                tots[c] = tot;
+                for a in 0..n {
+                    out[a][c] = if tot > 0.0 { r[a] / tot } else { 1.0 / n as f32 };
+                }
+            }
+            strategy.push(out);
+            reach.push(tots.to_vec());
+        }
+        Solution { strategy, reach }
+    }
+
+    fn freeze(&mut self, players: usize, threshold: f32) {
+        let sol = self.extract();
+        let w = reach_probs(self.tree, &sol, players);
+        for (i, nd) in self.tree.nodes.iter().enumerate() {
+            let Node::Decision { actions, .. } = nd else { continue };
+            if w[i].0 >= threshold {
+                continue;
+            }
+            self.frozen[i] = true;
+            let n = actions.len();
+            for c in 0..C {
+                for a in 0..n {
+                    let p = (sol.strategy[i][a][c] * 255.0).round() / 255.0;
+                    // regret-matching on non-negative "regrets" returns exactly this distribution
+                    self.regret[self.off[i] + c * n + a] = p;
+                    self.ssum[self.off[i] + c * n + a] = p;
+                }
             }
         }
-        strategy.push(out);
-        reach.push(tots.to_vec());
     }
-    Solution { strategy, reach }
+}
+
+/// Per node: probability the node is reached under `sol`, and each acting class's share of the
+/// actor's range there. Classes are combo-weighted and players independent (ignores card removal
+/// between players).
+pub fn reach_probs(tree: &Tree, sol: &Solution, players: usize) -> Vec<(f32, [f32; C])> {
+    let mut out = vec![(0.0, [0.0; C]); tree.nodes.len()];
+    let mut r = [[0f32; C]; 10];
+    for s in r.iter_mut().take(players) {
+        for c in 0..C {
+            s[c] = HandClass(c as u8).combos().len() as f32 / 1326.0;
+        }
+    }
+    fn go(t: &Tree, sol: &Solution, n: usize, r: &[[f32; C]; 10], p: usize, out: &mut Vec<(f32, [f32; C])>) {
+        let Node::Decision { seat, actions, .. } = &t.nodes[n] else { return };
+        let prob: f32 = r.iter().take(p).map(|x| x.iter().sum::<f32>()).product();
+        let s = *seat as usize;
+        let tot: f32 = r[s].iter().sum();
+        out[n] = (prob, std::array::from_fn(|c| if tot > 0.0 { r[s][c] / tot } else { 0.0 }));
+        for (k, &(_, child)) in actions.iter().enumerate() {
+            let mut nr = *r;
+            for c in 0..C {
+                nr[s][c] *= sol.strategy[n][k][c];
+            }
+            go(t, sol, child, &nr, p, out);
+        }
+    }
+    go(tree, sol, 0, &r, players, &mut out);
+    out
 }
 
 /// Values for player `p`'s classes: sum over opponent classes b of opp_reach[b] * w(a,b) * u_p(a,b),

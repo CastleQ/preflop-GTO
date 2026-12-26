@@ -1,5 +1,5 @@
 //! Experiments that decide how Plan 2 saves memory. All on 100bb cash, flop cap 3.
-//! Usage: experiment <precision|foldreuse|reach|cap|freeze> --iters <n> [--full]
+//! Usage: experiment <precision|foldreuse|reach|solve|compare> --iters <n> [--full]
 //! (default tree = DEEPFOLD-compare sizes: open 2.5/3, no limp; --full = all cash sizes + limps)
 use solver::cfr::{reach_probs, solve_with, Opts, Solution};
 use solver::config::{Format, GameConfig, SizeSet};
@@ -176,43 +176,29 @@ fn main() {
                 println!("- {t} 미만: {:.1}%", below[k] / total * 100.0);
             }
         }
-        "cap" => {
-            // flop cap 3 (two seeds) vs flop cap 4, in parallel threads; saves the cap-3 result for "freeze"
-            let s3 = SizeSet { max_flop: 3, ..sizes(full) };
-            let s4 = SizeSet { max_flop: 4, ..sizes(full) };
-            let t3 = build_tree_with(&cfg(6), &s3, 30_000_000).unwrap();
-            let (a, b, f4) = std::thread::scope(|sc| {
-                let h4 = sc.spawn(|| {
-                    let t4 = build_tree_with(&cfg(6), &s4, 30_000_000).unwrap();
-                    let s = solve_with(&t4, &cfg(6), &eq, iters, Opts::default());
-                    (t4, s)
-                });
-                let ha = sc.spawn(|| solve_with(&t3, &cfg(6), &eq, iters, Opts::default()));
-                let hb = sc.spawn(|| solve_with(&t3, &cfg(6), &eq, iters, seed2));
-                (ha.join().unwrap(), hb.join().unwrap(), h4.join().unwrap())
-            });
-            let w = reach(&t3, &a, 6);
-            println!("6인 오픈 비율(LJ/HJ/CO/BTN/SB): 3명 {} | 3명(다른 난수) {} | 4명 {}", rfi(&t3, &a, 6), rfi(&t3, &b, 6), rfi(&f4.0, &f4.1, 6));
-            report("기준(3명끼리, 다른 난수)", diff(&t3, &b, 0, &t3, &a, 0, &w));
-            let d = diff_common(&t3, &a, &f4.0, &f4.1, &w);
-            report("플랍 최대 3명 vs 4명(같은 선택지가 있는 곳만)", (d.0, d.1, d.2));
-            println!("  (선택지가 달라 비교에서 빠진 곳의 도달 비중 {:.2}%)", d.3 * 100.0);
-            save(&a, &format!("{}/base6.bin", out_dir()));
+        "solve" => {
+            // one 6-max solve saved to EXP_DIR/<name>.bin; run several as separate processes to fit memory
+            let cap: u8 = get("--cap").map_or(3, |v| v.parse().unwrap());
+            let name = get("--name").expect("--name");
+            let mut o = if args.iter().any(|a| a == "--seed2") { seed2 } else { Opts::default() };
+            if let Some(th) = get("--freeze") { o.freeze = Some((iters / 3, th.parse().unwrap())); }
+            let t = build_tree_with(&cfg(6), &SizeSet { max_flop: cap, ..sizes(full) }, 30_000_000).unwrap();
+            save(&solve_with(&t, &cfg(6), &eq, iters, o), &format!("{}/{name}.bin", out_dir()));
         }
-        "freeze" => {
-            // freeze low-reach lines at 1/3 of the run; compare with the saved cap-3 result
+        "compare" => {
+            // base = cap 3 default seed; seed2 = cap 3 other seed; cap4; f3 / f4 = frozen below 0.1% / 0.01%
             let t3 = build_tree_with(&cfg(6), &SizeSet { max_flop: 3, ..sizes(full) }, 30_000_000).unwrap();
-            let a = load(&t3, &format!("{}/base6.bin", out_dir()));
+            let p = |n: &str| format!("{}/{n}.bin", out_dir());
+            let a = load(&t3, &p("base"));
             let w = reach(&t3, &a, 6);
-            let at = iters / 3;
-            let (f1, f2) = std::thread::scope(|sc| {
-                let h1 = sc.spawn(|| solve_with(&t3, &cfg(6), &eq, iters, Opts { freeze: Some((at, 1e-3)), ..Opts::default() }));
-                let h2 = sc.spawn(|| solve_with(&t3, &cfg(6), &eq, iters, Opts { freeze: Some((at, 1e-4)), ..Opts::default() }));
-                (h1.join().unwrap(), h2.join().unwrap())
-            });
-            for (name, sol, th) in [("고정(도달 0.1% 미만)", &f1, 1e-3f32), ("고정(도달 0.01% 미만)", &f2, 1e-4)] {
-                report(name, diff(&t3, sol, 0, &t3, &a, 0, &w));
-                // frozen share measured on the unfrozen result's reach, as a memory-saving estimate
+            println!("6인 오픈 비율(LJ/HJ/CO/BTN/SB) 3명: {}", rfi(&t3, &a, 6));
+            let b = load(&t3, &p("seed2"));
+            println!("  3명(다른 난수): {}", rfi(&t3, &b, 6));
+            report("기준(3명끼리, 다른 난수)", diff(&t3, &b, 0, &t3, &a, 0, &w));
+            drop(b);
+            for (name, th) in [("f3", 1e-3f32), ("f4", 1e-4)] {
+                let f = load(&t3, &p(name));
+                report(&format!("고정(도달 {}% 미만)", th * 100.0), diff(&t3, &f, 0, &t3, &a, 0, &w));
                 let (mut tot, mut fr) = (0f64, 0f64);
                 for (i, n) in t3.nodes.iter().enumerate() {
                     if let Node::Decision { actions, .. } = n {
@@ -221,8 +207,14 @@ fn main() {
                     }
                 }
                 println!("  고정 대상 메모리 비율(어림) {:.1}% → 1바이트 저장 시 계산 메모리 약 {:.0}% 수준", fr / tot * 100.0, (1.0 - fr / tot * 7.0 / 8.0) * 100.0);
-                println!("  오픈 비율: {}", rfi(&t3, sol, 6));
+                println!("  오픈 비율: {}", rfi(&t3, &f, 6));
             }
+            let t4 = build_tree_with(&cfg(6), &SizeSet { max_flop: 4, ..sizes(full) }, 30_000_000).unwrap();
+            let f4 = load(&t4, &p("cap4"));
+            println!("  4명 오픈 비율: {}", rfi(&t4, &f4, 6));
+            let d = diff_common(&t3, &a, &t4, &f4, &w);
+            report("플랍 최대 3명 vs 4명(같은 선택지가 있는 곳만)", (d.0, d.1, d.2));
+            println!("  (선택지가 달라 비교에서 빠진 곳의 도달 비중 {:.2}%)", d.3 * 100.0);
         }
         x => panic!("unknown experiment {x}"),
     }

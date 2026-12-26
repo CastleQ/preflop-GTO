@@ -31,7 +31,7 @@ fn json_stack(txt: &str, stack: u32) -> (Vec<f32>, Vec<f32>) {
 #[cfg_attr(debug_assertions, ignore)] // slow in debug; run with --release
 fn matches_published_nash_10bb() {
     let cfg = GameConfig { players: 2, stack_bb: 10.0, format: Format::Tournament, ante: false };
-    let sizes = SizeSet { open: vec![], threebet: vec![], fourbet: vec![], limp: false, max_flop: 3 };
+    let sizes = SizeSet { open: vec![], threebet: vec![], fourbet: vec![], limp: false, max_flop: 3, cut_first_fold: false };
     let tree = build_tree_with(&cfg, &sizes, 1000).unwrap();
     let Node::Decision { actions, .. } = &tree.nodes[0] else { panic!() };
     assert_eq!(actions.iter().map(|a| a.0).collect::<Vec<_>>(), vec![Action::Fold, Action::AllIn]);

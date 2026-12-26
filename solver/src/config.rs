@@ -20,6 +20,9 @@ pub struct SizeSet {
     pub limp: bool,
     /// Max players seeing the flop via calls: a new entrant (not BB) may call only while fewer than max_flop-1 have entered.
     pub max_flop: u8,
+    /// 3+ players: replace the first seat's Fold subtree with an `Elsewhere` terminal; that line is
+    /// the (N-1)-player table, solved separately.
+    pub cut_first_fold: bool,
 }
 
 impl SizeSet {
@@ -31,6 +34,7 @@ impl SizeSet {
                 fourbet: vec![2.2],
                 limp: true,
                 max_flop: 3,
+                cut_first_fold: false,
             },
             Format::Cash => SizeSet {
                 open: vec![2.0, 2.5, 3.0, 4.0, 5.0],
@@ -38,6 +42,7 @@ impl SizeSet {
                 fourbet: vec![2.0, 3.0, 4.0],
                 limp: true,
                 max_flop: 3,
+                cut_first_fold: false,
             },
         }
     }

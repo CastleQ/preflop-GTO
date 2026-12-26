@@ -72,6 +72,10 @@ pub fn payoff_into(t: &TerminalKind, invested: &[f32], alive: &[u8], hands: &[Ha
     let pot: f32 = invested.iter().sum();
     let mut share = [0f32; 10];
     match t {
+        TerminalKind::Elsewhere => {
+            out[..n].fill(0.0);
+            return;
+        }
         TerminalKind::Uncontested => share[0] = 1.0,
         TerminalKind::AllIn | TerminalKind::SeeFlop => {
             if !shares(hands, eq, &mut share) {
@@ -154,6 +158,12 @@ mod tests {
             payoff_into(k, inv, alive, hs, &t, &mut out);
             assert_eq!(&out[..inv.len()], &payoff(k, inv, alive, hs, &t)[..]);
         }
+    }
+
+    #[test]
+    fn elsewhere_pays_zero() {
+        let t = Tables::load();
+        assert_eq!(payoff(&TerminalKind::Elsewhere, &[0.0; 4], &[], &[], &t), vec![0.0; 4]);
     }
 
     #[test]

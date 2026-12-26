@@ -14,6 +14,8 @@ pub enum TerminalKind {
     Uncontested,
     AllIn,
     SeeFlop,
+    /// Solved in another table (the first seat folded: the (N-1)-player game). Pays 0 here.
+    Elsewhere,
 }
 
 #[derive(Clone, Debug)]
@@ -146,8 +148,12 @@ impl B<'_> {
         let idx = self.push(Node::Decision { seat: s as u8, actions: vec![], pot })?;
         let mut out = vec![];
         for act in self.actions(st, s) {
-            let ns = self.apply(st, s, act);
-            let child = self.after(&ns, s)?;
+            let child = if idx == 0 && act == Action::Fold && self.sizes.cut_first_fold && self.n >= 3 {
+                self.push(Node::Terminal { kind: TerminalKind::Elsewhere, invested: vec![0.0; self.n], alive: vec![] })?
+            } else {
+                let ns = self.apply(st, s, act);
+                self.after(&ns, s)?
+            };
             out.push((act, child));
         }
         if let Node::Decision { actions, .. } = &mut self.nodes[idx] {
@@ -382,6 +388,20 @@ mod tests {
         s.limp = false;
         let t = build_tree_with(&cfg(2, 100.0, Format::Cash, false), &s, 1_000_000).unwrap();
         assert!(!acts(&t, 0).contains(&Action::Call));
+    }
+    #[test]
+    fn cut_tree_size_identity() {
+        for (format, stack, ante) in [(Format::Cash, 100.0, false), (Format::Tournament, 20.0, true)] {
+            let mut s = SizeSet::for_format(format);
+            let len = |p: u8, s: &SizeSet| build_tree_with(&cfg(p, stack, format, ante), s, 100_000_000).unwrap().nodes.len();
+            for p in 3..=7u8 {
+                let full = len(p, &s);
+                let smaller = len(p - 1, &s);
+                s.cut_first_fold = true;
+                assert_eq!(len(p, &s), full - smaller + 1, "{p} {format:?}");
+                s.cut_first_fold = false;
+            }
+        }
     }
     #[test]
     fn too_big_reports() {

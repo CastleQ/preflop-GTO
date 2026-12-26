@@ -9,9 +9,13 @@ fn sizes(format: Format, max_flop: u8) -> SizeSet {
     SizeSet { max_flop, ..SizeSet::for_format(format) }
 }
 
+fn cut_sizes(format: Format, max_flop: u8) -> SizeSet {
+    SizeSet { cut_first_fold: true, ..sizes(format, max_flop) }
+}
+
 /// One table row per combination; returns the markdown table and a totals line.
 fn measure_table(max_nodes: usize, caps: &[u8]) -> String {
-    let mut out = String::from("| 플랍 최대 | 인원 | 형식 | 스택(bb) | 앤티 | 전체 노드 | 결정 노드 | 예상 결과 바이트 | 상태 |\n|---|---|---|---|---|---|---|---|---|\n");
+    let mut out = String::from("| 플랍 최대 | 인원 | 형식 | 스택(bb) | 앤티 | 전체 노드 | 결정 노드 | 예상 결과 바이트 | 잘라낸 노드 | 상태 |\n|---|---|---|---|---|---|---|---|---|---|\n");
     let (mut tot_nodes, mut tot_bytes, mut over) = (0usize, 0usize, 0usize);
     for &cap in caps {
     for players in 2..=10u8 {
@@ -22,6 +26,7 @@ fn measure_table(max_nodes: usize, caps: &[u8]) -> String {
                     let cfg = GameConfig { players, stack_bb, format, ante };
                     let fmt = if format == Format::Cash { "캐시" } else { "토너" };
                     let head = format!("| {cap} | {players} | {fmt} | {stack_bb} | {} |", if ante { "켬" } else { "끔" });
+                    let cut = build_tree_with(&cfg, &cut_sizes(format, cap), max_nodes).map_or("-".into(), |t| t.nodes.len().to_string());
                     match build_tree_with(&cfg, &sizes(format, cap), max_nodes) {
                         Ok(t) => {
                             let (mut dec, mut bytes) = (0usize, 0usize);
@@ -29,9 +34,9 @@ fn measure_table(max_nodes: usize, caps: &[u8]) -> String {
                                 if let Node::Decision { actions, .. } = n { dec += 1; bytes += actions.len() * 169 * 4; }
                             }
                             tot_nodes += t.nodes.len(); tot_bytes += bytes;
-                            out += &format!("{head} {} | {dec} | {bytes} | ok |\n", t.nodes.len());
+                            out += &format!("{head} {} | {dec} | {bytes} | {cut} | ok |\n", t.nodes.len());
                         }
-                        Err(_) => { over += 1; out += &format!("{head} - | - | - | 상한 초과 |\n"); }
+                        Err(_) => { over += 1; out += &format!("{head} - | - | - | {cut} | 상한 초과 |\n"); }
                     }
                 }
             }

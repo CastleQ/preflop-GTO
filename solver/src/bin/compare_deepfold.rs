@@ -15,7 +15,7 @@ fn main() {
 
     let cfg = GameConfig { players: 6, stack_bb: 100.0, format: Format::Cash, ante: false };
     let d = SizeSet::for_format(Format::Cash);
-    let sizes = SizeSet { open: vec![2.5, 3.0], threebet: d.threebet, fourbet: d.fourbet, limp: false, max_flop: 3 };
+    let sizes = SizeSet { open: vec![2.5, 3.0], threebet: d.threebet, fourbet: d.fourbet, limp: false, max_flop: 3, cut_first_fold: false };
     let tree = build_tree_with(&cfg, &sizes, 3_000_000).expect("tree");
     let sol = solve(&tree, &cfg, &eq, iters);
 

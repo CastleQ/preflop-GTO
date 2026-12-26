@@ -2,7 +2,7 @@
 use crate::config::GameConfig;
 use crate::hands::{HandClass, NUM_CLASSES};
 use crate::terminal::{payoff, payoff_into, Tables};
-use crate::tree::{Node, Tree};
+use crate::tree::{Node, TerminalKind, Tree};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
@@ -114,8 +114,9 @@ impl Cfr<'_> {
         }
     }
 
-    /// Returns the traverser's net bb.
-    fn walk(&mut self, node: usize, trav: usize) -> f32 {
+    /// Returns the traverser's net bb. `w` is the importance weight from skipped `Elsewhere`
+    /// actions above (1.0 when none); it scales every regret and strategy-sum increment.
+    fn walk(&mut self, node: usize, trav: usize, w: f32) -> f32 {
         let tree = self.tree;
         match &tree.nodes[node] {
             Node::Terminal { kind, invested, alive } => {
@@ -142,26 +143,35 @@ impl Cfr<'_> {
                         let t = self.svisits[vi] as f64;
                         let keep = ((t - 1.0) / t).powi(GAMMA) as f32;
                         for a in 0..n {
-                            let x = get(&self.ssum, base + a) * keep + sigma[a];
+                            let x = get(&self.ssum, base + a) * keep + w * sigma[a];
                             self.ssum[base + a] = to_bf16(x, &mut self.rng);
                         }
                     }
-                    let u = self.uniform();
+                    // Elsewhere is only ever a Fold child, and Fold is always the first action
+                    let cut = *seat as usize != trav && matches!(tree.nodes[actions[0].1], Node::Terminal { kind: TerminalKind::Elsewhere, .. });
+                    // sample only the actions solved here; `keep` (= 1 - P(Elsewhere)) corrects for skipping it,
+                    // so this player's range below stays the unconditioned one
+                    let (first, keep) = if cut { (1, 1.0 - sigma[0]) } else { (0, 1.0) };
+                    if keep < 1e-6 {
+                        return 0.0;
+                    }
+                    let u = self.uniform() * keep;
                     let mut acc = 0.0;
                     let mut pick = n - 1;
-                    for a in 0..n {
+                    for a in first..n {
                         acc += sigma[a];
                         if u < acc {
                             pick = a;
                             break;
                         }
                     }
-                    return self.walk(actions[pick].1, trav);
+                    // keep == 1.0 without a cut, so these products are exact and uncut solves are unchanged
+                    return keep * self.walk(actions[pick].1, trav, w * keep);
                 }
                 let mut v = [0f32; MAX_ACTIONS];
                 let mut node_v = 0.0;
                 for a in 0..n {
-                    v[a] = self.walk(actions[a].1, trav);
+                    v[a] = self.walk(actions[a].1, trav, w);
                     node_v += sigma[a] * v[a];
                 }
                 self.visits[vi] += 1;
@@ -170,7 +180,7 @@ impl Cfr<'_> {
                 for a in 0..n {
                     // discount the accumulated regret by its sign (beta = 0 -> 0.5), then add this iteration's
                     let r = get(&self.regret, base + a);
-                    let x = r * if r > 0.0 { pos } else { 0.5 } + (v[a] - node_v);
+                    let x = r * if r > 0.0 { pos } else { 0.5 } + w * (v[a] - node_v);
                     self.regret[base + a] = to_bf16(x, &mut self.rng);
                 }
                 node_v
@@ -258,7 +268,7 @@ impl<'a> Run<'a> {
                 s.freeze(players, threshold);
             }
             s.deal(players);
-            s.walk(0, (i % players as u64) as usize);
+            s.walk(0, (i % players as u64) as usize, 1.0);
         }
         self.done += iters;
     }
@@ -513,7 +523,7 @@ mod tests {
     #[test]
     fn reach_marks_unvisited_rows() {
         let cfg = GameConfig { players: 2, stack_bb: 10.0, format: Format::Tournament, ante: false };
-        let sizes = SizeSet { open: vec![], threebet: vec![], fourbet: vec![], limp: false, max_flop: 3 };
+        let sizes = SizeSet { open: vec![], threebet: vec![], fourbet: vec![], limp: false, max_flop: 3, cut_first_fold: false };
         let tree = build_tree_with(&cfg, &sizes, 1000).unwrap();
         let Node::Decision { actions, .. } = &tree.nodes[0] else { panic!() };
         let bb = actions[1].1;
@@ -559,6 +569,21 @@ mod tests {
             assert_eq!(bits(&run.solution()), bits(&straight));
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore)]
+    fn cut_matches_full_open() {
+        let cfg = GameConfig { players: 4, stack_bb: 20.0, format: Format::Tournament, ante: false };
+        let eq = Tables::load();
+        let open = |cut: bool| {
+            let sizes = SizeSet { cut_first_fold: cut, ..SizeSet::for_format(cfg.format) };
+            let tree = build_tree_with(&cfg, &sizes, 10_000_000).unwrap();
+            let sol = solve(&tree, &cfg, &eq, 20_000_000);
+            (0..C).map(|c| HandClass(c as u8).combos().len() as f32 / 1326.0 * (1.0 - sol.strategy[0][0][c])).sum::<f32>()
+        };
+        let (cut, full) = (open(true), open(false));
+        assert!((cut - full).abs() < 0.03, "cut {cut} full {full}");
     }
 
     #[test]

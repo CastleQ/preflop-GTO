@@ -1,5 +1,7 @@
 # 계획 1: 계산기 핵심 + 측정 Implementation Plan
 
+> **2026-12-26 메모:** 이 계획의 "올인 합침 67%"·"플랍 상한" 규칙은 이후 결정으로 바뀌었다(올인 합침 90%, 플랍 최대 3명을 설정값으로). 최신 내용은 PRD(`docs/superpowers/specs/2026-12-18-preflop-gto-design.md`) 참고.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 2~10인 프리플랍 게임을 CFR로 푸는 계산기 핵심을 만들고, 1대1 올인/폴드 정답표로 검증한 뒤, 전체 범위의 계산량·용량·시간을 측정한다.

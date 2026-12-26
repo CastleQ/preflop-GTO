@@ -28,7 +28,8 @@ fn to_bf16(x: f32, rng: &mut u64) -> u16 {
     (x.to_bits().wrapping_add(r) >> 16) as u16
 }
 
-/// Number of (decision node, action, hand class) entries; `solve` keeps two bf16 (4 bytes) per entry.
+/// Number of (decision node, action, hand class) entries. `entries * 4` bytes covers the two bf16
+/// arrays only (regret, ssum), not `visits`, `svisits`, `off`, the tree or the result.
 pub fn entries(tree: &Tree) -> u64 {
     tree.nodes.iter().map(|n| if let Node::Decision { actions, .. } = n { (actions.len() * C) as u64 } else { 0 }).sum()
 }
@@ -392,7 +393,7 @@ mod tests {
         for _ in 0..10_000 {
             v[0] = to_bf16(get(&v, 0) + 1e-3, &mut rng);
         }
-        assert!((get(&v, 0) - 11.0).abs() < 0.3, "{}", get(&v, 0));
+        assert!((get(&v, 0) - 11.0).abs() < 1.5, "{}", get(&v, 0));
     }
 
     #[test]

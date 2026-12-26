@@ -10,10 +10,10 @@ pub struct Tables {
 
 impl Tables {
     pub fn load() -> Tables {
-        let d = env!("CARGO_MANIFEST_DIR");
+        // compiled into the binary so it runs on a machine without the source tree
         Tables {
-            e2: Equity2::load(format!("{d}/data/equity2.bin")),
-            e3: Equity3::load(format!("{d}/data/equity3.bin")),
+            e2: Equity2::from_bytes(include_bytes!("../data/equity2.bin")),
+            e3: Equity3::from_bytes(include_bytes!("../data/equity3.bin")),
             realize_oop: REALIZE_OOP,
         }
     }

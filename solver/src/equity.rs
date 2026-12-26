@@ -8,14 +8,16 @@ pub struct Equity2 {
     pub weight: Vec<f32>,
 }
 
-fn read_f32(path: impl AsRef<Path>) -> Vec<f32> {
-    let b = std::fs::read(path).expect("equity file");
+fn f32s(b: &[u8]) -> Vec<f32> {
     b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
 impl Equity2 {
     pub fn load(path: impl AsRef<Path>) -> Equity2 {
-        let v = read_f32(path);
+        Equity2::from_bytes(&std::fs::read(path).expect("equity file"))
+    }
+    pub fn from_bytes(b: &[u8]) -> Equity2 {
+        let v = f32s(b);
         let n = NUM_CLASSES * NUM_CLASSES;
         Equity2 { eq: v[..n].to_vec(), weight: v[n..].to_vec() }
     }
@@ -37,7 +39,11 @@ const NUM_TRIPLES: usize = NUM_CLASSES * (NUM_CLASSES + 1) * (NUM_CLASSES + 2) /
 
 impl Equity3 {
     pub fn load(path: impl AsRef<Path>) -> Equity3 {
-        let data = read_f32(path);
+        Equity3::from_bytes(&std::fs::read(path).expect("equity file"))
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Equity3 {
+        let data = f32s(b);
         assert_eq!(data.len(), NUM_TRIPLES * 4);
         Equity3 { data }
     }
@@ -210,5 +216,18 @@ mod tests {
         // permuting inputs permutes outputs
         let (v2, w2) = e.get(h("72o"), h("AA"), h("KK"));
         assert_eq!((v2[0], v2[1], v2[2], w2), (v[2], v[0], v[1], w));
+    }
+
+    #[test]
+    fn from_bytes_matches_file() {
+        let h = |s| HandClass::from_str(s).unwrap();
+        let a = Equity2::from_bytes(include_bytes!("../data/equity2.bin"));
+        let b = Equity2::load(concat!(env!("CARGO_MANIFEST_DIR"), "/data/equity2.bin"));
+        for (x, y) in [("AA", "KK"), ("72o", "AKs")] {
+            assert_eq!(a.get(h(x), h(y)), b.get(h(x), h(y)));
+        }
+        let a = Equity3::from_bytes(include_bytes!("../data/equity3.bin"));
+        let b = Equity3::load(concat!(env!("CARGO_MANIFEST_DIR"), "/data/equity3.bin"));
+        assert_eq!(a.get(h("AA"), h("KK"), h("QQ")), b.get(h("AA"), h("KK"), h("QQ")));
     }
 }

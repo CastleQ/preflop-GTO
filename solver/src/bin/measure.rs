@@ -62,7 +62,7 @@ fn mem_available() -> Option<u64> {
     Some(s.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
 }
 
-fn solve_sample(iters: u32, max_nodes: usize, cap: u8, players_list: &[u8]) {
+fn solve_sample(iters: u64, max_nodes: usize, cap: u8, players_list: &[u8]) {
     let eq = Tables::load();
     println!("\n## 표본 계산 ({iters}회, 100bb 캐시, 플랍 최대 {cap}명; 메모리는 샘플별 VmHWM, 리눅스 전용)");
     for &players in players_list {
@@ -90,7 +90,7 @@ fn main() {
     let caps = list("--caps", "3,4");
     if !args.iter().any(|a| a == "--no-table") { print!("{}", measure_table(max_nodes, &caps)); }
     if let Some(v) = get("--solve-sample") {
-        for &cap in &caps { solve_sample(v.parse().expect("--solve-sample <u32> 필요"), max_nodes, cap, &list("--players", "2,6,9")); }
+        for &cap in &caps { solve_sample(v.parse().expect("--solve-sample <u64> 필요"), max_nodes, cap, &list("--players", "2,6,9")); }
     }
 }
 

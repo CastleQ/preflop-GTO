@@ -45,7 +45,7 @@ pub struct Opts {
     /// Experiment: at iteration `.0`, freeze every node reached with probability below `.1` at its
     /// current average strategy (rounded to 1/255 steps, as 1-byte storage would). Frozen nodes stop
     /// updating and the traverser samples them instead of exploring every action.
-    pub freeze: Option<(u32, f32)>,
+    pub freeze: Option<(u64, f32)>,
 }
 
 impl Default for Opts {
@@ -178,11 +178,11 @@ impl Cfr<'_> {
 ///
 /// Convergence to a Nash equilibrium is guaranteed only for 2 players; with 3+ players the
 /// result is an approximation (no equilibrium guarantee).
-pub fn solve(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u32) -> Solution {
+pub fn solve(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u64) -> Solution {
     solve_with(tree, cfg, eq, iters, Opts::default())
 }
 
-pub fn solve_with(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u32, opts: Opts) -> Solution {
+pub fn solve_with(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u64, opts: Opts) -> Solution {
     let players = cfg.players as usize;
     let (mut off, mut row) = (vec![usize::MAX; tree.nodes.len()], vec![usize::MAX; tree.nodes.len()]);
     let (mut total, mut rows) = (0usize, 0usize);
@@ -218,12 +218,12 @@ pub fn solve_with(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u32, opts: 
         bf16: opts.bf16,
         frozen: vec![false; tree.nodes.len()],
     };
-    for i in 0..iters as usize {
-        if opts.freeze.is_some_and(|(at, _)| at as usize == i) {
+    for i in 0..iters {
+        if opts.freeze.is_some_and(|(at, _)| at == i) {
             s.freeze(players, opts.freeze.unwrap().1);
         }
         s.deal(players);
-        s.walk(0, i % players);
+        s.walk(0, (i % players as u64) as usize);
     }
     // regrets are not needed for the result; free them before building it to lower peak memory
     s.regret = vec![];

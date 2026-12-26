@@ -129,7 +129,7 @@ fn report(name: &str, d: (f64, f64, f64)) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let get = |k: &str| args.iter().position(|a| a == k).map(|i| args[i + 1].clone());
-    let iters: u32 = get("--iters").expect("--iters <n>").parse().unwrap();
+    let iters: u64 = get("--iters").expect("--iters <n>").parse().unwrap();
     let full = args.iter().any(|a| a == "--full");
     let eq = Tables::load();
     let seed2 = Opts { seed: 12345, ..Opts::default() };

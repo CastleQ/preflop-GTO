@@ -11,7 +11,7 @@ fn main() {
     let get = |k: &str| args.iter().position(|a| a == k).map(|i| args[i + 1].clone());
     let mut eq = Tables::load();
     if let Some(v) = get("--realize-oop") { eq.realize_oop = v.parse().unwrap(); }
-    let iters: u32 = get("--iters").map_or(1_000_000, |v| v.parse().unwrap());
+    let iters: u64 = get("--iters").map_or(1_000_000, |v| v.parse().unwrap());
 
     let cfg = GameConfig { players: 6, stack_bb: 100.0, format: Format::Cash, ante: false };
     let d = SizeSet::for_format(Format::Cash);

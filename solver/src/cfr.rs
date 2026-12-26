@@ -3,11 +3,14 @@ use crate::config::GameConfig;
 use crate::hands::{HandClass, NUM_CLASSES};
 use crate::terminal::{payoff, payoff_into, Tables};
 use crate::tree::{Node, Tree};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::Path;
 
 const C: usize = NUM_CLASSES;
 const MAX_ACTIONS: usize = 16;
 const ALPHA: f64 = 1.5;
 const GAMMA: i32 = 2;
+const MAGIC: &[u8; 5] = b"PFGC1";
 
 /// Reads one bf16 entry (the top 16 bits of an f32).
 fn get(v: &[u16], i: usize) -> f32 {
@@ -193,7 +196,12 @@ pub fn solve(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u64) -> Solution
 }
 
 pub fn solve_with(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u64, opts: Opts) -> Solution {
-    let players = cfg.players as usize;
+    let mut run = Run::new(tree, cfg, eq, opts);
+    run.step(iters);
+    run.solution()
+}
+
+fn new_cfr<'a>(tree: &'a Tree, eq: &'a Tables, seed: u64) -> Cfr<'a> {
     let (mut off, mut row) = (vec![usize::MAX; tree.nodes.len()], vec![usize::MAX; tree.nodes.len()]);
     let (mut total, mut rows) = (0usize, 0usize);
     for (i, nd) in tree.nodes.iter().enumerate() {
@@ -213,7 +221,7 @@ pub fn solve_with(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u64, opts: 
             class_of[b * 52 + a] = k as u8;
         }
     }
-    let mut s = Cfr {
+    Cfr {
         tree,
         eq,
         off,
@@ -224,22 +232,128 @@ pub fn solve_with(tree: &Tree, cfg: &GameConfig, eq: &Tables, iters: u64, opts: 
         svisits: vec![0; rows],
         class_of,
         hands: [HandClass(0); 10],
-        rng: opts.seed | 1,
+        rng: seed | 1,
         frozen: vec![false; tree.nodes.len()],
-    };
-    for i in 0..iters {
-        if opts.freeze.is_some_and(|(at, _)| at == i) {
-            s.freeze(players, opts.freeze.unwrap().1);
-        }
-        s.deal(players);
-        s.walk(0, (i % players as u64) as usize);
     }
-    // regrets are not needed for the result; free them before building it to lower peak memory
-    s.regret = vec![];
-    s.extract()
+}
+
+/// A solve that can be stepped, checkpointed and resumed bit-identically.
+pub struct Run<'a> {
+    cfr: Cfr<'a>,
+    done: u64,
+    players: usize,
+    freeze: Option<(u64, f32)>,
+}
+
+impl<'a> Run<'a> {
+    pub fn new(tree: &'a Tree, cfg: &GameConfig, eq: &'a Tables, opts: Opts) -> Run<'a> {
+        Run { cfr: new_cfr(tree, eq, opts.seed), done: 0, players: cfg.players as usize, freeze: opts.freeze }
+    }
+
+    /// Runs `iters` more iterations, numbered from `done`.
+    pub fn step(&mut self, iters: u64) {
+        let (s, players) = (&mut self.cfr, self.players);
+        for i in self.done..self.done + iters {
+            if let Some((_, threshold)) = self.freeze.filter(|&(at, _)| at == i) {
+                s.freeze(players, threshold);
+            }
+            s.deal(players);
+            s.walk(0, (i % players as u64) as usize);
+        }
+        self.done += iters;
+    }
+
+    pub fn done(&self) -> u64 {
+        self.done
+    }
+
+    pub fn solution(mut self) -> Solution {
+        // regrets are not needed for the result; free them before building it to lower peak memory
+        self.cfr.regret = vec![];
+        self.cfr.extract()
+    }
+
+    /// Writes `<path>.tmp`, then renames it over `path`, so an interrupted save keeps the old file.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let s = &self.cfr;
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let mut w = BufWriter::new(std::fs::File::create(&tmp)?);
+        w.write_all(MAGIC)?;
+        for x in [s.tree.nodes.len() as u64, s.regret.len() as u64, self.done, s.rng] {
+            w.write_all(&x.to_le_bytes())?;
+        }
+        for &x in s.regret.iter().chain(&s.ssum) {
+            w.write_all(&x.to_le_bytes())?;
+        }
+        for &x in s.visits.iter().chain(&s.svisits) {
+            w.write_all(&x.to_le_bytes())?;
+        }
+        for &x in &s.frozen {
+            w.write_all(&[x as u8])?;
+        }
+        w.write_all(&s.file_len().to_le_bytes())?;
+        let f = w.into_inner()?;
+        // without this a power cut can leave the renamed file empty
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    }
+
+    // shortcut: a freeze still pending at save time is not stored, so it never fires after load;
+    // store it in the checkpoint if freeze runs ever need resuming before the trigger.
+    pub fn load(tree: &'a Tree, cfg: &GameConfig, eq: &'a Tables, path: &Path) -> Result<Run<'a>, String> {
+        let mut run = Run::new(tree, cfg, eq, Opts::default());
+        run.read(path).map_err(|e| format!("체크포인트가 이 설정과 맞지 않거나 손상됨: {}: {e}", path.display()))?;
+        Ok(run)
+    }
+
+    fn read(&mut self, path: &Path) -> io::Result<()> {
+        fn take<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
+            let mut b = [0; N];
+            r.read_exact(&mut b)?;
+            Ok(b)
+        }
+        let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why);
+        let s = &mut self.cfr;
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        let r = &mut BufReader::new(file);
+        if &take(r)? != MAGIC {
+            return Err(bad("not a checkpoint file"));
+        }
+        for want in [s.tree.nodes.len(), s.regret.len()] {
+            if u64::from_le_bytes(take(r)?) != want as u64 {
+                return Err(bad("tree shape differs"));
+            }
+        }
+        if len != s.file_len() {
+            return Err(bad("wrong file length (truncated?)"));
+        }
+        self.done = u64::from_le_bytes(take(r)?);
+        s.rng = u64::from_le_bytes(take(r)?);
+        for x in s.regret.iter_mut().chain(&mut s.ssum) {
+            *x = u16::from_le_bytes(take(r)?);
+        }
+        for x in s.visits.iter_mut().chain(&mut s.svisits) {
+            *x = u32::from_le_bytes(take(r)?);
+        }
+        for x in s.frozen.iter_mut() {
+            *x = take::<1>(r)?[0] != 0;
+        }
+        if u64::from_le_bytes(take(r)?) != len {
+            return Err(bad("length trailer differs"));
+        }
+        Ok(())
+    }
 }
 
 impl Cfr<'_> {
+    /// Checkpoint size: magic, 4 header u64s, arrays, length trailer.
+    fn file_len(&self) -> u64 {
+        (MAGIC.len() + 4 * 8 + (self.regret.len() + self.ssum.len()) * 2 + (self.visits.len() + self.svisits.len()) * 4 + self.frozen.len() + 8) as u64
+    }
+
     fn extract(&self) -> Solution {
         let (mut strategy, mut reach) = (vec![], vec![]);
         for (i, nd) in self.tree.nodes.iter().enumerate() {
@@ -409,5 +523,64 @@ mod tests {
         assert_eq!(sol.reach[bb].iter().filter(|&&x| x > 0.0).count(), 1);
         assert!(sol.strategy[0].iter().all(|a| a.iter().all(|&p| p == 0.5)));
         assert!(sol.reach.iter().zip(&tree.nodes).all(|(r, n)| r.is_empty() == matches!(n, Node::Terminal { .. })));
+    }
+
+    fn tree3(players: u8) -> (GameConfig, Tree) {
+        let cfg = GameConfig { players, stack_bb: 20.0, format: Format::Tournament, ante: false };
+        let tree = crate::tree::build_tree(&cfg, 10_000_000).unwrap();
+        (cfg, tree)
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("pfgc-{}-{name}", std::process::id()))
+    }
+
+    fn bits(s: &Solution) -> Vec<u32> {
+        let strat = s.strategy.iter().flatten().flatten();
+        strat.chain(s.reach.iter().flatten()).map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn resume_matches_straight_run() {
+        let (cfg, tree) = tree3(3);
+        let eq = Tables::load();
+        let path = tmp("resume.ckpt");
+        // the second case freezes before the save, so `frozen` must survive the checkpoint
+        for freeze in [None, Some((10_000, 0.05))] {
+            let opts = Opts { freeze, ..Opts::default() };
+            let straight = solve_with(&tree, &cfg, &eq, 40_000, opts);
+            let mut run = Run::new(&tree, &cfg, &eq, opts);
+            run.step(20_000);
+            run.save(&path).unwrap();
+            drop(run);
+            let mut run = Run::load(&tree, &cfg, &eq, &path).unwrap();
+            assert_eq!(run.done(), 20_000);
+            run.step(20_000);
+            assert_eq!(bits(&run.solution()), bits(&straight));
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn truncated_checkpoint_is_rejected() {
+        let (cfg, tree) = tree3(3);
+        let eq = Tables::load();
+        let path = tmp("truncated.ckpt");
+        Run::new(&tree, &cfg, &eq, Opts::default()).save(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(Run::load(&tree, &cfg, &eq, &path).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_for_other_tree_is_rejected() {
+        let (cfg3, t3) = tree3(3);
+        let (cfg4, t4) = tree3(4);
+        let eq = Tables::load();
+        let path = tmp("other-tree.ckpt");
+        Run::new(&t3, &cfg3, &eq, Opts::default()).save(&path).unwrap();
+        assert!(Run::load(&t4, &cfg4, &eq, &path).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 }

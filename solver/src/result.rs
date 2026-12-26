@@ -216,6 +216,9 @@ pub fn read_result(bytes: &[u8]) -> Result<ResultFile, String> {
         let reach = f32::from_le_bytes(take(4)?.try_into().unwrap());
         let range: [u8; C] = take(C)?.try_into().unwrap();
         let strat = (0..n).map(|_| take(C).map(|b| b.try_into().unwrap())).collect::<Result<_, _>>()?;
+        if nodes.contains_key(&path) {
+            return Err(format!("결과 파일에 같은 경로가 두 번 있음: \"{path}\""));
+        }
         nodes.insert(path, NodeRec { seat, actions, reach, range, strat });
     }
     if p != bytes.len() {
@@ -302,6 +305,24 @@ mod tests {
             assert_eq!(f.cut_first_fold, want);
             assert_eq!(f.nodes.keys().any(|k| k.starts_with('f')), !want);
         }
+    }
+
+    #[test]
+    fn duplicate_path_is_rejected() {
+        let cfg = GameConfig { players: 2, stack_bb: 10.0, format: Format::Tournament, ante: false };
+        let tree = build_tree(&cfg, 1_000_000).unwrap();
+        let eq = Tables::load();
+        let path = tmp("dup.pfgr");
+        // min_reach above 1 keeps only the root
+        Run::new(&tree, &cfg, &eq, Opts::default()).export(&cfg, &path, 2.0).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let count_at = 9 + u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
+        let root = bytes[count_at + 4..].to_vec();
+        bytes.extend_from_slice(&root);
+        bytes[count_at..count_at + 4].copy_from_slice(&2u32.to_le_bytes());
+        let r = read_result(&bytes).err();
+        assert!(r.as_ref().is_some_and(|e| e.contains("두 번")), "{r:?}");
     }
 
     #[test]

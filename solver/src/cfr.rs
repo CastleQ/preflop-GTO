@@ -37,6 +37,25 @@ pub fn entries(tree: &Tree) -> u64 {
     tree.nodes.iter().map(|n| if let Node::Decision { actions, .. } = n { (actions.len() * C) as u64 } else { 0 }).sum()
 }
 
+/// Upper bound on the heap a `Run` over `tree` holds, the tree included: every vector `new_cfr`
+/// allocates, the node vector and each node's own vectors (by capacity), plus 32 bytes of
+/// allocator overhead per allocation. Not counted: the shared `Tables` and the process itself.
+pub fn run_bytes(tree: &Tree) -> u64 {
+    let (n, e) = (tree.nodes.len() as u64, entries(tree));
+    let rows = tree.nodes.iter().filter(|x| matches!(x, Node::Decision { .. })).count() as u64 * C as u64;
+    let node_heap: u64 = tree
+        .nodes
+        .iter()
+        .map(|x| match x {
+            Node::Decision { actions, .. } => (actions.capacity() * std::mem::size_of::<(crate::tree::Action, usize)>()) as u64 + 32,
+            Node::Terminal { invested, alive, .. } => (invested.capacity() * 4 + alive.capacity()) as u64 + 64,
+        })
+        .sum();
+    let tree_bytes = tree.nodes.capacity() as u64 * std::mem::size_of::<Node>() as u64 + node_heap;
+    // regret + ssum (bf16), visits + svisits (u32), off + row (usize), frozen (bool), class_of, 7 allocations
+    tree_bytes + e * 4 + rows * 8 + n * (2 * 8 + 1) + 52 * 52 + 7 * 32
+}
+
 pub struct Solution {
     /// `strategy[node][action][class]`: average strategy; empty for terminal nodes; unreached classes are uniform.
     pub strategy: Vec<Vec<[f32; 169]>>,

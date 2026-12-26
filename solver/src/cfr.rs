@@ -277,6 +277,15 @@ impl<'a> Run<'a> {
         self.done
     }
 
+    pub(crate) fn tree(&self) -> &'a Tree {
+        self.cfr.tree
+    }
+
+    /// Average strategy `[action][class]` at decision node `i`, read straight from the bf16 sums.
+    pub(crate) fn node_strategy(&self, i: usize, n: usize) -> Vec<[f32; 169]> {
+        self.cfr.avg(i, n).0
+    }
+
     pub fn solution(mut self) -> Solution {
         // regrets are not needed for the result; free them before building it to lower peak memory
         self.cfr.regret = vec![];
@@ -372,22 +381,27 @@ impl Cfr<'_> {
                 reach.push(vec![]);
                 continue;
             };
-            let n = actions.len();
-            let mut out = vec![[0f32; 169]; n];
-            let mut tots = [0f32; 169];
-            for c in 0..C {
-                let base = self.off[i] + c * n;
-                let r: [f32; MAX_ACTIONS] = std::array::from_fn(|a| if a < n { get(&self.ssum, base + a) } else { 0.0 });
-                let tot: f32 = r[..n].iter().sum();
-                tots[c] = tot;
-                for a in 0..n {
-                    out[a][c] = if tot > 0.0 { r[a] / tot } else { 1.0 / n as f32 };
-                }
-            }
+            let (out, tots) = self.avg(i, actions.len());
             strategy.push(out);
             reach.push(tots.to_vec());
         }
         Solution { strategy, reach }
+    }
+
+    /// Node `i`'s average strategy `[action][class]` (unreached classes uniform) and each row's total weight.
+    fn avg(&self, i: usize, n: usize) -> (Vec<[f32; 169]>, [f32; 169]) {
+        let mut out = vec![[0f32; 169]; n];
+        let mut tots = [0f32; 169];
+        for c in 0..C {
+            let base = self.off[i] + c * n;
+            let r: [f32; MAX_ACTIONS] = std::array::from_fn(|a| if a < n { get(&self.ssum, base + a) } else { 0.0 });
+            let tot: f32 = r[..n].iter().sum();
+            tots[c] = tot;
+            for a in 0..n {
+                out[a][c] = if tot > 0.0 { r[a] / tot } else { 1.0 / n as f32 };
+            }
+        }
+        (out, tots)
     }
 
     fn freeze(&mut self, players: usize, threshold: f32) {

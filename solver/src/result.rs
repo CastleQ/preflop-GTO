@@ -1,6 +1,6 @@
 //! Result files the site reads: one per config, streamed node by node from a `Run`.
 //! Format: docs/result-format.md.
-use crate::cfr::Run;
+use crate::cfr::{f16_bits, f16_val, Run};
 use crate::config::{seat_names, Format, GameConfig};
 use crate::hands::{HandClass, NUM_CLASSES};
 use crate::tree::{Action, Node, TerminalKind, Tree};
@@ -9,7 +9,7 @@ use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const C: usize = NUM_CLASSES;
-const MAGIC: &[u8; 5] = b"PFGR1";
+const MAGIC: &[u8; 5] = b"PFGR2";
 
 pub struct ExportStats {
     pub nodes: u64,
@@ -22,6 +22,8 @@ pub struct NodeRec {
     pub reach: f32,
     pub range: [u8; 169],
     pub strat: Vec<[u8; 169]>,
+    /// `ev[action][class]`: net bb from the start of the hand; NaN = no sample.
+    pub ev: Vec<[f32; 169]>,
 }
 
 pub struct ResultFile {
@@ -159,6 +161,11 @@ impl<W: Write> Ex<'_, '_, W> {
         for row in &strat {
             w.write_all(&row.map(q))?;
         }
+        for row in self.run.node_ev(node, n) {
+            // f16 values decoded from the EV buffer re-encode exactly with zero rounding bits
+            let b: Vec<u8> = row.iter().flat_map(|&x| f16_bits(x, 0).to_le_bytes()).collect();
+            w.write_all(&b)?;
+        }
         self.nodes += 1;
         for (k, &(a, child)) in actions.iter().enumerate() {
             let mut nr = *r;
@@ -216,10 +223,13 @@ pub fn read_result(bytes: &[u8]) -> Result<ResultFile, String> {
         let reach = f32::from_le_bytes(take(4)?.try_into().unwrap());
         let range: [u8; C] = take(C)?.try_into().unwrap();
         let strat = (0..n).map(|_| take(C).map(|b| b.try_into().unwrap())).collect::<Result<_, _>>()?;
+        let ev = (0..n)
+            .map(|_| take(2 * C).map(|b| std::array::from_fn(|c| f16_val(u16::from_le_bytes([b[2 * c], b[2 * c + 1]])))))
+            .collect::<Result<_, _>>()?;
         if nodes.contains_key(&path) {
             return Err(format!("결과 파일에 같은 경로가 두 번 있음: \"{path}\""));
         }
-        nodes.insert(path, NodeRec { seat, actions, reach, range, strat });
+        nodes.insert(path, NodeRec { seat, actions, reach, range, strat, ev });
     }
     if p != bytes.len() {
         return Err("결과 파일 끝에 남는 데이터".into());
@@ -268,6 +278,24 @@ mod tests {
         let bb = &f.nodes["a"];
         assert_eq!(bb.seat, 1);
         assert_eq!(bb.actions, vec![Action::Fold, Action::Call]);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore)]
+    fn ev_survives_export() {
+        let cfg = GameConfig { players: 2, stack_bb: 10.0, format: Format::Tournament, ante: false };
+        let tree = build_tree(&cfg, 1_000_000).unwrap();
+        let eq = Tables::load();
+        let mut run = Run::new(&tree, &cfg, &eq, Opts::default());
+        run.step(1_000_000);
+        run.compute_ev(100_000);
+        let path = tmp("ev.pfgr");
+        run.export(&cfg, &path, 1e-4).unwrap();
+        let f = read_result(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let root = &f.nodes[""];
+        assert_eq!(root.ev.len(), root.actions.len());
+        assert!(root.ev[0].iter().all(|&v| (v + 0.5).abs() < 0.01), "{:?}", root.ev[0]);
     }
 
     #[test]

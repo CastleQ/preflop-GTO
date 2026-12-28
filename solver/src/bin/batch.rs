@@ -3,7 +3,8 @@
 //!
 //! Ctrl+C is not caught (std alone cannot do it portably); an interrupted job resumes from its
 //! last checkpoint, at most 30 minutes old. `--max-minutes` or a `<out>/STOP` file stops cleanly
-//! with a fresh checkpoint.
+//! with a fresh checkpoint. The EV pass after solving is not checkpointed: stopped there, the next
+//! run loads the finished solve and redoes only the EV pass.
 use solver::cfr::{Opts, Run};
 use solver::config::seat_names;
 use solver::jobs::{build, can_start, first_open_pct, jobs_where, Job};
@@ -125,6 +126,30 @@ fn run_job(ctx: &Ctx, job: &Job) {
             last_print = Instant::now();
         }
     }
+    // the EV pass frees the regrets, so this is the last checkpoint that can be written
+    if run.done() > done0 {
+        save(&run);
+    }
+    let ev_iters = job.iters / 10;
+    ctx.say(&format!("[{key}] EV 계산 중: {} 회", count(ev_iters)));
+    let (t1, mut ev_done) = (Instant::now(), 0);
+    let mut last_print = t1;
+    while ev_done < ev_iters {
+        let k = CHUNK.min(ev_iters - ev_done);
+        run.compute_ev(k);
+        ev_done += k;
+        let stop = ctx.stop_requested();
+        if stop || ctx.past_deadline() {
+            let why = if stop { "멈춤 요청" } else { "시간 제한" };
+            ctx.say(&format!("[{key}] {why}: EV 계산 중이라 저장하지 않고 멈춥니다. 다시 실행하면 해 계산은 건너뛰고 EV만 처음부터 다시 합니다"));
+            return;
+        }
+        if last_print.elapsed() >= PRINT_EVERY {
+            let left = t1.elapsed().as_secs_f64() / ev_done as f64 * (ev_iters - ev_done) as f64;
+            ctx.say(&format!("[{key}] EV 계산 중 {}/{} 회 ({}%), 남은 시간 약 {}", count(ev_done), count(ev_iters), ev_done * 100 / ev_iters, dur(left)));
+            last_print = Instant::now();
+        }
+    }
     let res = ctx.out.join(format!("{key}.pfgr"));
     match run.export(&job.cfg, &res, MIN_REACH) {
         Ok(s) => {
@@ -133,11 +158,8 @@ fn run_job(ctx: &Ctx, job: &Job) {
                 let _ = std::fs::remove_file(&ckpt);
             }
         }
-        // keep going from here next time instead of from zero
-        Err(e) => {
-            ctx.say(&format!("[{key}] 결과 파일 쓰기 실패({}): {e}", res.display()));
-            save(&run);
-        }
+        // no save here: the regrets are gone, and the checkpoint written before the EV pass is the one to keep
+        Err(e) => ctx.say(&format!("[{key}] 결과 파일 쓰기 실패({}): {e}. 다시 실행하면 마지막 체크포인트부터 이어서 합니다", res.display())),
     }
 }
 

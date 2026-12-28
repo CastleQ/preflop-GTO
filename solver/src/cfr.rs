@@ -31,6 +31,37 @@ fn to_bf16(x: f32, rng: &mut u64) -> u16 {
     (x.to_bits().wrapping_add(r) >> 16) as u16
 }
 
+const F16_NAN: u16 = 0x7E00;
+
+/// f32 -> IEEE half bits. Like `to_bf16`, `rand`'s random low bits are added before truncating
+/// (stochastic rounding); out-of-range values become infinity.
+pub(crate) fn f16_bits(x: f32, rand: u32) -> u16 {
+    if x.is_nan() {
+        return F16_NAN;
+    }
+    let sign = (x.to_bits() >> 16) as u16 & 0x8000;
+    let a = x.abs();
+    let h = if a < 6.103_515_6e-5 {
+        // below 2^-14 halves are subnormal: integer steps of 2^-24 (1024 rounds up into the first normal)
+        (a * 16_777_216.0 + (rand & 0xffff) as f32 / 65_536.0) as u32
+    } else {
+        // the kept top 10 mantissa bits; re-bias the exponent from 127 to 15
+        ((a.to_bits() + (rand & 0x1fff)) >> 13) - (112 << 10)
+    };
+    sign | h.min(0x7c00) as u16
+}
+
+pub(crate) fn f16_val(b: u16) -> f32 {
+    let (e, m) = ((b >> 10 & 0x1f) as u32, (b & 0x3ff) as u32);
+    let v = match e {
+        0 => m as f32 / 16_777_216.0,
+        31 if m == 0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => f32::from_bits((e + 112) << 23 | m << 13),
+    };
+    if b & 0x8000 != 0 { -v } else { v }
+}
+
 /// Number of (decision node, action, hand class) entries. `entries * 4` bytes covers the two bf16
 /// arrays only (regret, ssum), not `visits`, `svisits`, `off`, the tree or the result.
 pub fn entries(tree: &Tree) -> u64 {
@@ -80,6 +111,19 @@ struct Cfr<'a> {
     hands: [HandClass; 10],
     rng: u64,
     frozen: Vec<bool>,
+    /// f16 bits per (node, class, action) from `Run::compute_ev`, NaN = no sample. Takes over
+    /// `regret`'s buffer, so it is empty while solving.
+    ev: Vec<u16>,
+}
+
+/// Normalized positive part of row `base..base + n` of `v` (uniform if none): regret matching on
+/// `regret`, the average strategy on `ssum`.
+fn matched(v: &[u16], base: usize, n: usize, out: &mut [f32; MAX_ACTIONS]) {
+    let r: [f32; MAX_ACTIONS] = std::array::from_fn(|a| if a < n { get(v, base + a).max(0.0) } else { 0.0 });
+    let tot: f32 = r[..n].iter().sum();
+    for a in 0..n {
+        out[a] = if tot > 0.0 { r[a] / tot } else { 1.0 / n as f32 };
+    }
 }
 
 /// Solver options; `Opts::default()` is what `solve` uses.
@@ -124,15 +168,6 @@ impl Cfr<'_> {
         }
     }
 
-    /// Regret matching on the row's positive regrets (uniform if none).
-    fn current(&self, base: usize, n: usize, out: &mut [f32; MAX_ACTIONS]) {
-        let r: [f32; MAX_ACTIONS] = std::array::from_fn(|a| if a < n { get(&self.regret, base + a).max(0.0) } else { 0.0 });
-        let tot: f32 = r[..n].iter().sum();
-        for a in 0..n {
-            out[a] = if tot > 0.0 { r[a] / tot } else { 1.0 / n as f32 };
-        }
-    }
-
     /// Returns the traverser's net bb. `w` is the importance weight from skipped `Elsewhere`
     /// actions above (1.0 when none); it scales every regret and strategy-sum increment.
     fn walk(&mut self, node: usize, trav: usize, w: f32) -> f32 {
@@ -152,7 +187,7 @@ impl Cfr<'_> {
                 let c = self.hands[*seat as usize].0 as usize;
                 let base = self.off[node] + c * n;
                 let mut sigma = [0f32; MAX_ACTIONS];
-                self.current(base, n, &mut sigma);
+                matched(&self.regret, base, n, &mut sigma);
                 let vi = self.row[node] + c;
                 let frozen = self.frozen[node];
                 if *seat as usize != trav || frozen {
@@ -205,6 +240,52 @@ impl Cfr<'_> {
                 node_v
             }
         }
+    }
+
+    /// EV pass: the traverser's net bb under the average strategy, with every traverser action
+    /// evaluated and averaged into `ev`. None when an opponent takes the root's `Elsewhere` fold:
+    /// that deal never reaches the solved nodes, so dropping it leaves their averages unbiased.
+    fn ev_walk(&mut self, node: usize, trav: usize) -> Option<f32> {
+        let tree = self.tree;
+        let Node::Decision { seat, actions, .. } = &tree.nodes[node] else { return Some(self.walk(node, trav, 1.0)) };
+        let n = actions.len();
+        let c = self.hands[*seat as usize].0 as usize;
+        let base = self.off[node] + c * n;
+        let mut sigma = [0f32; MAX_ACTIONS];
+        matched(&self.ssum, base, n, &mut sigma);
+        if *seat as usize != trav {
+            let u = self.uniform();
+            let mut acc = 0.0;
+            let mut pick = n - 1;
+            for a in 0..n {
+                acc += sigma[a];
+                if u < acc {
+                    pick = a;
+                    break;
+                }
+            }
+            let child = actions[pick].1;
+            if matches!(tree.nodes[child], Node::Terminal { kind: TerminalKind::Elsewhere, .. }) {
+                return None;
+            }
+            return self.ev_walk(child, trav);
+        }
+        let mut v = [0f32; MAX_ACTIONS];
+        let mut node_v = 0.0;
+        for a in 0..n {
+            v[a] = self.ev_walk(actions[a].1, trav)?;
+            node_v += sigma[a] * v[a];
+        }
+        let vi = self.row[node] + c;
+        self.visits[vi] += 1;
+        let k = self.visits[vi] as f32;
+        for a in 0..n {
+            // running mean; the first sample replaces the NaN
+            let x = if k == 1.0 { v[a] } else { let old = f16_val(self.ev[base + a]); old + (v[a] - old) / k };
+            let r = (self.next() >> 32) as u32;
+            self.ev[base + a] = f16_bits(x, r);
+        }
+        Some(node_v)
     }
 }
 
@@ -263,6 +344,7 @@ fn new_cfr<'a>(tree: &'a Tree, eq: &'a Tables, seed: u64) -> Cfr<'a> {
         hands: [HandClass(0); 10],
         rng: seed | 1,
         frozen: vec![false; tree.nodes.len()],
+        ev: vec![],
     }
 }
 
@@ -272,11 +354,12 @@ pub struct Run<'a> {
     done: u64,
     players: usize,
     freeze: Option<(u64, f32)>,
+    ev_done: u64,
 }
 
 impl<'a> Run<'a> {
     pub fn new(tree: &'a Tree, cfg: &GameConfig, eq: &'a Tables, opts: Opts) -> Run<'a> {
-        Run { cfr: new_cfr(tree, eq, opts.seed), done: 0, players: cfg.players as usize, freeze: opts.freeze }
+        Run { cfr: new_cfr(tree, eq, opts.seed), done: 0, players: cfg.players as usize, freeze: opts.freeze, ev_done: 0 }
     }
 
     /// Runs `iters` more iterations, numbered from `done`.
@@ -290,6 +373,30 @@ impl<'a> Run<'a> {
             s.walk(0, (i % players as u64) as usize, 1.0);
         }
         self.done += iters;
+    }
+
+    /// Runs `iters` more EV-pass iterations (traverser rotating from where the last call stopped)
+    /// with the average strategy fixed: per (node, class, action) the mean net bb, as `payoff`.
+    /// The first call turns the regret buffer into the EV buffer and reuses `visits` as sample
+    /// counts, so memory does not grow; solving is over after it (no `step`, no `save`).
+    pub fn compute_ev(&mut self, iters: u64) {
+        let s = &mut self.cfr;
+        if s.ev.is_empty() {
+            s.ev = std::mem::take(&mut s.regret);
+            s.ev.fill(F16_NAN);
+            s.visits.fill(0);
+        }
+        for i in self.ev_done..self.ev_done + iters {
+            s.deal(self.players);
+            s.ev_walk(0, (i % self.players as u64) as usize);
+        }
+        self.ev_done += iters;
+    }
+
+    /// EV `[action][class]` at decision node `i` from `compute_ev`; NaN where no sample (all NaN before it).
+    pub(crate) fn node_ev(&self, i: usize, n: usize) -> Vec<[f32; 169]> {
+        let s = &self.cfr;
+        (0..n).map(|a| std::array::from_fn(|c| s.ev.get(s.off[i] + c * n + a).map_or(f32::NAN, |&b| f16_val(b)))).collect()
     }
 
     pub fn done(&self) -> u64 {
@@ -314,6 +421,8 @@ impl<'a> Run<'a> {
     /// Writes `<path>.tmp`, then renames it over `path`, so an interrupted save keeps the old file.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let s = &self.cfr;
+        // the regrets are gone after `compute_ev`; saving would overwrite a good checkpoint with a useless one
+        assert!(s.ev.is_empty(), "save after compute_ev");
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let mut w = BufWriter::new(std::fs::File::create(&tmp)?);
@@ -551,6 +660,65 @@ mod tests {
             v[0] = to_bf16(get(&v, 0) + 1e-3, &mut rng);
         }
         assert!((get(&v, 0) - 11.0).abs() < 1.5, "{}", get(&v, 0));
+    }
+
+    #[test]
+    fn f16_roundtrip() {
+        let mut rng = Opts::default().seed;
+        for x in [0.0f32, 0.5, -0.5, 1.0, -1.0, 99.99, -327.5, 1000.0] {
+            for r in [0, 0x1fff, (xorshift(&mut rng) >> 32) as u32] {
+                let y = f16_val(f16_bits(x, r));
+                assert!((y - x).abs() <= x.abs() * 1e-3, "{x} -> {y}");
+            }
+        }
+        assert!(f16_val(f16_bits(f32::NAN, 0)).is_nan());
+        // stochastic rounding is unbiased: 0.1 is not representable, its mean over many roundings is
+        let mean: f32 = (0..10_000).map(|_| f16_val(f16_bits(0.1, (xorshift(&mut rng) >> 32) as u32))).sum::<f32>() / 1e4;
+        assert!((mean - 0.1).abs() < 2e-6, "{mean}");
+    }
+
+    fn hu_ev() -> (Tree, Tables, GameConfig) {
+        let cfg = GameConfig { players: 2, stack_bb: 10.0, format: Format::Tournament, ante: false };
+        (crate::tree::build_tree(&cfg, 1_000_000).unwrap(), Tables::load(), cfg)
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore)]
+    fn ev_hu_pushfold_exact_folds() {
+        let (tree, eq, cfg) = hu_ev();
+        let mut run = Run::new(&tree, &cfg, &eq, Opts::default());
+        run.step(1_000_000);
+        run.compute_ev(100_000);
+        let Node::Decision { actions, .. } = &tree.nodes[0] else { panic!() };
+        let root = run.node_ev(0, actions.len());
+        assert!(root[0].iter().all(|&v| (v + 0.5).abs() < 0.01), "{:?}", root[0]);
+        let shove = actions.iter().position(|a| a.0 == crate::tree::Action::AllIn).unwrap();
+        let bb = actions[shove].1;
+        let Node::Decision { actions: bb_actions, .. } = &tree.nodes[bb] else { panic!() };
+        let bb_ev = run.node_ev(bb, bb_actions.len());
+        assert!(bb_ev[0].iter().all(|&v| (v + 1.0).abs() < 0.01), "{:?}", bb_ev[0]);
+        let (aa, x72) = (HandClass::from_str("AA").unwrap().0 as usize, HandClass::from_str("72o").unwrap().0 as usize);
+        assert!(root[shove][aa] > 0.0, "{}", root[shove][aa]);
+        assert!(root[shove][x72] < root[shove][aa]);
+    }
+
+    #[test]
+    fn ev_keeps_peak() {
+        let cfg = GameConfig { players: 6, stack_bb: 30.0, format: Format::Cash, ante: false };
+        let tree = crate::jobs::build(&cfg);
+        let eq = Tables::load();
+        let before = run_bytes(&tree);
+        let mut run = Run::new(&tree, &cfg, &eq, Opts::default());
+        run.step(2_000);
+        let (e, rows) = (entries(&tree) as usize, run.cfr.visits.len());
+        let regret_at = run.cfr.regret.as_ptr();
+        run.compute_ev(2_000);
+        let s = &run.cfr;
+        // the EV values live in the regret buffer itself and the sample counts in `visits`: nothing new is allocated
+        assert_eq!(s.ev.as_ptr(), regret_at);
+        assert_eq!((s.ev.capacity(), s.regret.capacity(), s.ssum.capacity()), (e, 0, e));
+        assert_eq!((s.visits.capacity(), s.svisits.capacity()), (rows, rows));
+        assert_eq!(run_bytes(&tree), before);
     }
 
     #[test]

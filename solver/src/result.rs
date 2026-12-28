@@ -1,6 +1,6 @@
 //! Result files the site reads: one per config, streamed node by node from a `Run`.
 //! Format: docs/result-format.md.
-use crate::cfr::{f16_bits, f16_val, Run};
+use crate::cfr::{f16_bits, f16_val, q, Run, F16_NEAREST};
 use crate::config::{seat_names, Format, GameConfig};
 use crate::hands::{HandClass, NUM_CLASSES};
 use crate::tree::{Action, Node, TerminalKind, Tree};
@@ -68,10 +68,6 @@ pub fn lookup(players: u8, path: &[Action]) -> (u8, Vec<Action>) {
         i += 1;
     }
     (p, path[i..].to_vec())
-}
-
-fn q(x: f32) -> u8 {
-    (x.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 impl Run<'_> {
@@ -162,8 +158,7 @@ impl<W: Write> Ex<'_, '_, W> {
             w.write_all(&row.map(q))?;
         }
         for row in self.run.node_ev(node, n) {
-            // f16 values decoded from the EV buffer re-encode exactly with zero rounding bits
-            let b: Vec<u8> = row.iter().flat_map(|&x| f16_bits(x, 0).to_le_bytes()).collect();
+            let b: Vec<u8> = row.iter().flat_map(|&x| f16_bits(x, F16_NEAREST).to_le_bytes()).collect();
             w.write_all(&b)?;
         }
         self.nodes += 1;

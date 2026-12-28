@@ -32,9 +32,15 @@ fn to_bf16(x: f32, rng: &mut u64) -> u16 {
 }
 
 const F16_NAN: u16 = 0x7E00;
+pub(crate) const F16_NEAREST: u32 = 0x1000;
 
-/// f32 -> IEEE half bits. Like `to_bf16`, `rand`'s random low bits are added before truncating
-/// (stochastic rounding); out-of-range values become infinity.
+/// A probability as the result file stores it: x 255, rounded.
+pub(crate) fn q(x: f32) -> u8 {
+    (x.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// f32 -> IEEE half bits. Like `to_bf16`, `rand`'s low 13 bits are added below the kept bits
+/// before truncating: random `rand` rounds stochastically, `F16_NEAREST` to nearest. Out of range -> infinity.
 pub(crate) fn f16_bits(x: f32, rand: u32) -> u16 {
     if x.is_nan() {
         return F16_NAN;
@@ -43,7 +49,7 @@ pub(crate) fn f16_bits(x: f32, rand: u32) -> u16 {
     let a = x.abs();
     let h = if a < 6.103_515_6e-5 {
         // below 2^-14 halves are subnormal: integer steps of 2^-24 (1024 rounds up into the first normal)
-        (a * 16_777_216.0 + (rand & 0xffff) as f32 / 65_536.0) as u32
+        (a * 16_777_216.0 + (rand & 0x1fff) as f32 / 8192.0) as u32
     } else {
         // the kept top 10 mantissa bits; re-bias the exponent from 127 to 15
         ((a.to_bits() + (rand & 0x1fff)) >> 13) - (112 << 10)
@@ -83,7 +89,10 @@ pub fn run_bytes(tree: &Tree) -> u64 {
         })
         .sum();
     let tree_bytes = tree.nodes.capacity() as u64 * std::mem::size_of::<Node>() as u64 + node_heap;
-    // regret + ssum (bf16), visits + svisits (u32), off + row (usize), frozen (bool), class_of, 7 allocations
+    // regret + ssum (bf16), visits + svisits (u32), off + row (usize), frozen (bool), class_of, 7 allocations.
+    // The EV pass holds strat (u8) + ev (f32) + visits per entry/row: 5e + 4r, under the 4e + 8r here
+    // while e <= 4r (at most 4 actions per decision node on average; the 240 batch trees have at most
+    // 2.99). Building strat beside ssum, after regret is freed, holds 3e + 8r.
     tree_bytes + e * 4 + rows * 8 + n * (2 * 8 + 1) + 52 * 52 + 7 * 32
 }
 
@@ -111,9 +120,19 @@ struct Cfr<'a> {
     hands: [HandClass; 10],
     rng: u64,
     frozen: Vec<bool>,
-    /// f16 bits per (node, class, action) from `Run::compute_ev`, NaN = no sample. Takes over
-    /// `regret`'s buffer, so it is empty while solving.
-    ev: Vec<u16>,
+    /// EV pass only (both empty while solving): the average strategy per (node, class, action) as
+    /// `q` bytes, and the importance-weighted sum of the action's net bb; the row's weight sum is
+    /// kept as f32 bits in `visits`.
+    strat: Vec<u8>,
+    ev: Vec<f32>,
+}
+
+/// Normalized `q` bytes of row `base..base + n` (uniform if all 0).
+fn strat_row(v: &[u8], base: usize, n: usize, out: &mut [f32; MAX_ACTIONS]) {
+    let tot: u32 = v[base..base + n].iter().map(|&x| x as u32).sum();
+    for a in 0..n {
+        out[a] = if tot > 0 { v[base + a] as f32 / tot as f32 } else { 1.0 / n as f32 };
+    }
 }
 
 /// Normalized positive part of row `base..base + n` of `v` (uniform if none): regret matching on
@@ -242,50 +261,44 @@ impl Cfr<'_> {
         }
     }
 
-    /// EV pass: the traverser's net bb under the average strategy, with every traverser action
-    /// evaluated and averaged into `ev`. None when an opponent takes the root's `Elsewhere` fold:
-    /// that deal never reaches the solved nodes, so dropping it leaves their averages unbiased.
-    fn ev_walk(&mut self, node: usize, trav: usize) -> Option<f32> {
+    /// EV pass: the traverser's net bb under the fixed average strategy `strat`; every traverser
+    /// action is evaluated and added to `ev` with weight `w`. Opponents sample one action; at the
+    /// cut root they skip `Elsewhere` and `w` carries 1 - P(Elsewhere), as in `walk`.
+    fn ev_walk(&mut self, node: usize, trav: usize, w: f32) -> f32 {
         let tree = self.tree;
-        let Node::Decision { seat, actions, .. } = &tree.nodes[node] else { return Some(self.walk(node, trav, 1.0)) };
+        let Node::Decision { seat, actions, .. } = &tree.nodes[node] else { return self.walk(node, trav, 1.0) };
         let n = actions.len();
         let c = self.hands[*seat as usize].0 as usize;
         let base = self.off[node] + c * n;
         let mut sigma = [0f32; MAX_ACTIONS];
-        matched(&self.ssum, base, n, &mut sigma);
+        strat_row(&self.strat, base, n, &mut sigma);
         if *seat as usize != trav {
-            let u = self.uniform();
+            let cut = node == 0 && matches!(tree.nodes[actions[0].1], Node::Terminal { kind: TerminalKind::Elsewhere, .. });
+            let (first, keep) = if cut { (1, 1.0 - sigma[0]) } else { (0, 1.0) };
+            if keep < 1e-6 {
+                return 0.0;
+            }
+            let u = self.uniform() * keep;
             let mut acc = 0.0;
             let mut pick = n - 1;
-            for a in 0..n {
+            for a in first..n {
                 acc += sigma[a];
                 if u < acc {
                     pick = a;
                     break;
                 }
             }
-            let child = actions[pick].1;
-            if matches!(tree.nodes[child], Node::Terminal { kind: TerminalKind::Elsewhere, .. }) {
-                return None;
-            }
-            return self.ev_walk(child, trav);
+            return self.ev_walk(actions[pick].1, trav, w * keep);
         }
-        let mut v = [0f32; MAX_ACTIONS];
         let mut node_v = 0.0;
         for a in 0..n {
-            v[a] = self.ev_walk(actions[a].1, trav)?;
-            node_v += sigma[a] * v[a];
+            let v = self.ev_walk(actions[a].1, trav, w);
+            self.ev[base + a] += w * v;
+            node_v += sigma[a] * v;
         }
         let vi = self.row[node] + c;
-        self.visits[vi] += 1;
-        let k = self.visits[vi] as f32;
-        for a in 0..n {
-            // running mean; the first sample replaces the NaN
-            let x = if k == 1.0 { v[a] } else { let old = f16_val(self.ev[base + a]); old + (v[a] - old) / k };
-            let r = (self.next() >> 32) as u32;
-            self.ev[base + a] = f16_bits(x, r);
-        }
-        Some(node_v)
+        self.visits[vi] = (f32::from_bits(self.visits[vi]) + w).to_bits();
+        node_v
     }
 }
 
@@ -344,6 +357,7 @@ fn new_cfr<'a>(tree: &'a Tree, eq: &'a Tables, seed: u64) -> Cfr<'a> {
         hands: [HandClass(0); 10],
         rng: seed | 1,
         frozen: vec![false; tree.nodes.len()],
+        strat: vec![],
         ev: vec![],
     }
 }
@@ -364,6 +378,7 @@ impl<'a> Run<'a> {
 
     /// Runs `iters` more iterations, numbered from `done`.
     pub fn step(&mut self, iters: u64) {
+        assert!(self.cfr.ev.is_empty(), "step after compute_ev");
         let (s, players) = (&mut self.cfr, self.players);
         for i in self.done..self.done + iters {
             if let Some((_, threshold)) = self.freeze.filter(|&(at, _)| at == i) {
@@ -377,18 +392,34 @@ impl<'a> Run<'a> {
 
     /// Runs `iters` more EV-pass iterations (traverser rotating from where the last call stopped)
     /// with the average strategy fixed: per (node, class, action) the mean net bb, as `payoff`.
-    /// The first call turns the regret buffer into the EV buffer and reuses `visits` as sample
-    /// counts, so memory does not grow; solving is over after it (no `step`, no `save`).
+    /// The first call replaces the solver arrays by the EV arrays (see `run_bytes`); solving is over
+    /// after it (no `step`, no `save`), and `node_strategy` then reads the `q`-rounded strategy.
     pub fn compute_ev(&mut self, iters: u64) {
         let s = &mut self.cfr;
         if s.ev.is_empty() {
-            s.ev = std::mem::take(&mut s.regret);
-            s.ev.fill(F16_NAN);
-            s.visits.fill(0);
+            assert!(s.ssum.len() <= 4 * s.visits.len(), "EV pass would need more memory than run_bytes reserved");
+            // regret goes first so the byte strategy is built beside ssum alone
+            s.regret = vec![];
+            let mut strat = vec![0u8; s.ssum.len()];
+            for (i, nd) in s.tree.nodes.iter().enumerate() {
+                let Node::Decision { actions, .. } = nd else { continue };
+                let n = actions.len();
+                let (out, _) = s.avg(i, n);
+                for c in 0..C {
+                    for a in 0..n {
+                        strat[s.off[i] + c * n + a] = q(out[a][c]);
+                    }
+                }
+            }
+            s.strat = strat;
+            s.ssum = vec![];
+            s.svisits = vec![];
+            s.ev = vec![0.0; s.strat.len()];
+            s.visits.fill(0); // 0u32 = 0.0f32
         }
         for i in self.ev_done..self.ev_done + iters {
             s.deal(self.players);
-            s.ev_walk(0, (i % self.players as u64) as usize);
+            s.ev_walk(0, (i % self.players as u64) as usize, 1.0);
         }
         self.ev_done += iters;
     }
@@ -396,7 +427,14 @@ impl<'a> Run<'a> {
     /// EV `[action][class]` at decision node `i` from `compute_ev`; NaN where no sample (all NaN before it).
     pub(crate) fn node_ev(&self, i: usize, n: usize) -> Vec<[f32; 169]> {
         let s = &self.cfr;
-        (0..n).map(|a| std::array::from_fn(|c| s.ev.get(s.off[i] + c * n + a).map_or(f32::NAN, |&b| f16_val(b)))).collect()
+        (0..n)
+            .map(|a| {
+                std::array::from_fn(|c| {
+                    let wt = s.visits.get(s.row[i] + c).map_or(0.0, |&b| f32::from_bits(b));
+                    if s.ev.is_empty() || wt <= 0.0 { f32::NAN } else { s.ev[s.off[i] + c * n + a] / wt }
+                })
+            })
+            .collect()
     }
 
     pub fn done(&self) -> u64 {
@@ -407,9 +445,14 @@ impl<'a> Run<'a> {
         self.cfr.tree
     }
 
-    /// Average strategy `[action][class]` at decision node `i`, read straight from the bf16 sums.
+    /// Average strategy `[action][class]` at decision node `i`, read straight from the bf16 sums
+    /// (after `compute_ev`, from its `q` bytes, so `q` of it gives back the same bytes).
     pub(crate) fn node_strategy(&self, i: usize, n: usize) -> Vec<[f32; 169]> {
-        self.cfr.avg(i, n).0
+        let s = &self.cfr;
+        if s.strat.is_empty() {
+            return s.avg(i, n).0;
+        }
+        (0..n).map(|a| std::array::from_fn(|c| s.strat[s.off[i] + c * n + a] as f32 / 255.0)).collect()
     }
 
     pub fn solution(mut self) -> Solution {
@@ -703,6 +746,31 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(debug_assertions, ignore)]
+    fn ev_hu_bb_call_aa_matches_equity() {
+        let (tree, eq, cfg) = hu_ev();
+        let mut run = Run::new(&tree, &cfg, &eq, Opts::default());
+        run.step(1_000_000);
+        run.compute_ev(2_000_000);
+        let Node::Decision { actions, .. } = &tree.nodes[0] else { panic!() };
+        let shove = actions.iter().position(|a| a.0 == crate::tree::Action::AllIn).unwrap();
+        let (bb, sb) = (actions[shove].1, run.node_strategy(0, actions.len()));
+        let Node::Decision { actions: bb_actions, .. } = &tree.nodes[bb] else { panic!() };
+        let Node::Terminal { invested, alive, kind } = &tree.nodes[bb_actions[1].1] else { panic!() };
+        let aa = HandClass::from_str("AA").unwrap();
+        // SB's shove range weighted by combo pairs next to AA (card removal), BB's payoff per SB class
+        let (mut num, mut den) = (0.0, 0.0);
+        for b in 0..C {
+            let (_, w) = eq.e2.get(aa, HandClass(b as u8));
+            let p = w * sb[shove][b];
+            num += p * payoff(kind, invested, alive, &[HandClass(b as u8), aa], &eq)[1];
+            den += p;
+        }
+        let got = run.node_ev(bb, bb_actions.len())[1][aa.0 as usize];
+        assert!((got - num / den).abs() < 0.05, "EV {got}, equity table {}", num / den);
+    }
+
+    #[test]
     fn ev_keeps_peak() {
         let cfg = GameConfig { players: 6, stack_bb: 30.0, format: Format::Cash, ante: false };
         let tree = crate::jobs::build(&cfg);
@@ -710,14 +778,16 @@ mod tests {
         let before = run_bytes(&tree);
         let mut run = Run::new(&tree, &cfg, &eq, Opts::default());
         run.step(2_000);
-        let (e, rows) = (entries(&tree) as usize, run.cfr.visits.len());
-        let regret_at = run.cfr.regret.as_ptr();
+        let s = &run.cfr;
+        let solver_arrays = (s.regret.capacity() + s.ssum.capacity()) * 2 + (s.visits.capacity() + s.svisits.capacity()) * 4;
+        assert_eq!(solver_arrays as u64, entries(&tree) * 4 + s.visits.len() as u64 * 8, "the arrays run_bytes counts");
         run.compute_ev(2_000);
         let s = &run.cfr;
-        // the EV values live in the regret buffer itself and the sample counts in `visits`: nothing new is allocated
-        assert_eq!(s.ev.as_ptr(), regret_at);
-        assert_eq!((s.ev.capacity(), s.regret.capacity(), s.ssum.capacity()), (e, 0, e));
-        assert_eq!((s.visits.capacity(), s.svisits.capacity()), (rows, rows));
+        let ev_arrays = (s.regret.capacity() + s.ssum.capacity()) * 2
+            + (s.visits.capacity() + s.svisits.capacity()) * 4
+            + s.strat.capacity()
+            + s.ev.capacity() * 4;
+        assert!(ev_arrays <= solver_arrays, "EV {ev_arrays} > solve {solver_arrays}");
         assert_eq!(run_bytes(&tree), before);
     }
 

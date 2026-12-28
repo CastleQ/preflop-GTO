@@ -1,8 +1,9 @@
-//! Batch runner: solves the 270 configs within a memory budget, resumable from checkpoints.
+//! Batch runner: solves the 240 configs within a memory budget, resumable from checkpoints.
 //! Usage: batch [--out results] [--jobs N] [--mem-gb G] [--only "6p,cash"] [--iters-scale X] [--max-minutes M] [--plan]
 //!
 //! Ctrl+C is not caught (std alone cannot do it portably); an interrupted job resumes from its
-//! last checkpoint, at most 30 minutes old. `--max-minutes` stops cleanly with a fresh checkpoint.
+//! last checkpoint, at most 30 minutes old. `--max-minutes` or a `<out>/STOP` file stops cleanly
+//! with a fresh checkpoint.
 use solver::cfr::{Opts, Run};
 use solver::config::seat_names;
 use solver::jobs::{build, can_start, first_open_pct, jobs_where, Job};
@@ -12,6 +13,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +30,7 @@ struct Ctx {
     deadline: Option<Instant>,
     start: Instant,
     log: Mutex<File>,
+    save_failed: AtomicBool,
 }
 
 impl Ctx {
@@ -40,6 +43,9 @@ impl Ctx {
     }
     fn past_deadline(&self) -> bool {
         self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+    fn stop_requested(&self) -> bool {
+        self.out.join("STOP").exists()
     }
 }
 
@@ -84,6 +90,7 @@ fn run_job(ctx: &Ctx, job: &Job) {
         let r = run.save(&ckpt);
         if let Err(e) = &r {
             ctx.say(&format!("[{key}] 체크포인트 저장 실패({}): {e}", ckpt.display()));
+            ctx.save_failed.store(true, Ordering::Relaxed);
         }
         r.is_ok()
     };
@@ -91,9 +98,11 @@ fn run_job(ctx: &Ctx, job: &Job) {
     let (mut last_save, mut last_print) = (t0, t0);
     while run.done() < job.iters {
         run.step(CHUNK.min(job.iters - run.done()));
-        if ctx.past_deadline() {
+        let stop = ctx.stop_requested();
+        if stop || ctx.past_deadline() {
             if save(&run) {
-                ctx.say(&format!("[{key}] 시간 제한: {} 회에서 체크포인트 저장. 다시 실행하면 이어서 계산합니다", count(run.done())));
+                let why = if stop { "멈춤 요청" } else { "시간 제한" };
+                ctx.say(&format!("[{key}] {why}: {} 회에서 체크포인트 저장. 다시 실행하면 이어서 계산합니다", count(run.done())));
             }
             return;
         }
@@ -171,6 +180,14 @@ fn main() {
     let scale = num("--iters-scale").unwrap_or(1.0);
     let deadline = num("--max-minutes").map(|m| Instant::now() + Duration::from_secs_f64(m * 60.0));
 
+    // a STOP left from last time is removed here, before the slow job listing, so one made during it counts
+    if !args.iter().any(|a| a == "--plan") {
+        match std::fs::remove_file(out.join("STOP")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("이전 STOP 파일을 지울 수 없습니다: {e}"),
+            _ => {}
+        }
+    }
+
     println!("작업 목록을 만드는 중입니다(설정마다 트리를 한 번씩 만들어 메모리를 잽니다)...");
     let mut jobs = jobs_where(|cfg| {
         let key = config_key(cfg);
@@ -187,13 +204,17 @@ fn main() {
 
     std::fs::create_dir_all(out.join("ckpt")).unwrap_or_else(|e| panic!("{} 폴더를 만들 수 없습니다: {e}", out.display()));
     let log = File::options().append(true).create(true).open(out.join("log.txt")).expect("log.txt를 열 수 없습니다");
-    let ctx = Ctx { out, eq, deadline, start: Instant::now(), log: Mutex::new(log) };
+    let ctx = Ctx { out, eq, deadline, start: Instant::now(), log: Mutex::new(log), save_failed: AtomicBool::new(false) };
     ctx.say(&format!("작업 {}개, 동시 {workers}개, 메모리 한도 {:.1}GB", jobs.len(), budget as f64 / GB));
     let mut queue = VecDeque::new();
     for j in jobs {
         let key = config_key(&j.cfg);
         if ctx.out.join(format!("{key}.pfgr")).exists() {
             ctx.say(&format!("[{key}] 결과 파일이 이미 있어 건너뜀"));
+            // left behind if the run was cut off between writing the result and removing the checkpoint
+            for ext in ["ckpt", "ckpt.tmp"] {
+                let _ = std::fs::remove_file(ctx.out.join("ckpt").join(format!("{key}.{ext}")));
+            }
         } else if j.est_bytes > budget {
             ctx.say(&format!("[{key}] 필요 {:.2}GB > 여유 {:.2}GB, 건너뜀", j.est_bytes as f64 / GB, budget as f64 / GB));
         } else {
@@ -211,7 +232,7 @@ fn main() {
                     let mut g = state.lock().unwrap();
                     loop {
                         // past the deadline no new job starts, except the first (`--max-minutes 0` = one chunk, then checkpoint)
-                        if ctx.past_deadline() && g.2 {
+                        if ctx.stop_requested() || ctx.past_deadline() && g.2 {
                             return;
                         }
                         match g.0.front() {
@@ -235,7 +256,13 @@ fn main() {
         }
     });
     let left = state.into_inner().unwrap().0.len();
-    if left > 0 {
+    if ctx.stop_requested() {
+        ctx.say(if ctx.save_failed.load(Ordering::Relaxed) {
+            "멈춤 요청을 받아 끝냈지만 저장하지 못한 작업이 있습니다. 위의 저장 실패 메시지를 Claude에게 알려 주세요"
+        } else {
+            "멈춤 요청을 받아 저장하고 끝냈습니다. 다시 시작하면 이어서 계산합니다."
+        });
+    } else if left > 0 {
         ctx.say(&format!("시간 제한으로 {left}개 작업은 시작하지 않았습니다. 다시 실행하면 이어서 합니다"));
     }
     ctx.say("끝");

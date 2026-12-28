@@ -1,11 +1,11 @@
-//! The 270 batch configs, their iteration counts and memory/time estimates.
+//! The 240 batch configs, their iteration counts and memory/time estimates.
 use crate::cfr::{run_bytes, Run};
 use crate::config::{Format, GameConfig, SizeSet};
 use crate::hands::HandClass;
 use crate::tree::{build_tree_with, Tree};
 
 pub const STACKS: [f32; 10] = [10.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 60.0, 75.0, 100.0];
-/// With `max_flop: 3` no cut tree of the 270 exceeds this (docs/measurements/2026-12-measure.md).
+/// With `max_flop: 3` no cut tree of the 240 exceeds this (docs/measurements/2026-12-measure.md).
 pub const MAX_NODES: usize = 30_000_000;
 
 #[derive(Clone, Debug)]
@@ -50,7 +50,7 @@ pub fn build(cfg: &GameConfig) -> Tree {
     build_tree_with(cfg, &sizes, MAX_NODES).expect("트리가 노드 상한을 넘음")
 }
 
-/// All 270 configs, smallest estimated memory first. Builds each tree once, one at a time.
+/// All 240 configs, smallest estimated memory first. Builds each tree once, one at a time.
 pub fn all_jobs() -> Vec<Job> {
     jobs_where(|_| true)
 }
@@ -58,7 +58,8 @@ pub fn all_jobs() -> Vec<Job> {
 /// `all_jobs` limited to the configs `keep` accepts; only those trees are built.
 pub fn jobs_where(keep: impl Fn(&GameConfig) -> bool) -> Vec<Job> {
     let mut jobs = vec![];
-    for players in 2..=10u8 {
+    // shortcut: 10인은 메모리 부족으로 보류, 사이트는 "준비 중입니다"
+    for players in 2..=9u8 {
         for (format, ante) in [(Format::Cash, false), (Format::Tournament, false), (Format::Tournament, true)] {
             for stack_bb in STACKS {
                 let cfg = GameConfig { players, stack_bb, format, ante };
@@ -89,7 +90,8 @@ mod tests {
     #[cfg_attr(debug_assertions, ignore)]
     fn all_jobs_count() {
         let jobs = all_jobs();
-        assert_eq!(jobs.len(), 270);
+        assert_eq!(jobs.len(), 240);
+        assert!(jobs.iter().all(|j| j.cfg.players <= 9));
         assert_eq!(jobs[0].cfg.players, 2);
         assert!(jobs.windows(2).all(|w| w[0].est_bytes <= w[1].est_bytes));
     }
